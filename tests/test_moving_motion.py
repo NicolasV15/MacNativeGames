@@ -1,0 +1,149 @@
+"""Breath of the Wild 1.9.0 on the Mac: the motion of a Divine Beast's rooms (a second camera) and of what moves on its own,
+for frame interpolation and edge smoothing (totk_moving.h). The kernels run on the GPU on synthetic depth
+(tests/moving_probe.m), next to the ones every other game keeps."""
+import ast
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+GFX = ROOT / 'games/totk/third_party/d2r_gfx/gfx/nvn'
+
+
+def mfx_source():
+    """The MSL of mfx_mv as totk_mfx.m holds it: its string literals joined."""
+    text = (GFX / 'totk_mfx.m').read_text()
+    block = text[text.index('static const char *src ='):]
+    block = block[:block.index('MTLCompileOptions')]
+    return ''.join(ast.literal_eval(m) for line in block.splitlines() if not line.strip().startswith('//')
+                   for m in re.findall(r'"(?:[^"\\]|\\.)*"', line))
+
+
+class Scope(unittest.TestCase):
+    def test_only_botw_190_on_the_mac(self):
+        guard = '#if defined(GAME_BOTW190) && !TARGET_OS_IPHONE\n#define %s 1'
+        for name, macro in (('nvn_mtl.m', 'MOVING_MOTION'), ('totk_mfx.m', 'MFX_MOVING'), ('totk_taa.m', 'TAA_MOVING')):
+            self.assertIn(guard % macro, (GFX / name).read_text(), name)
+
+    def test_nothing_is_read_while_both_are_off(self):
+        text = (GFX / 'totk_moving_cam.inc').read_text()
+        self.assertIn('if (g_mcam_done || !(mfx_enabled() || taa_active())) { g_mcam_in = 0; return; }', text)
+
+    def test_diagnostic_logs_gated_by_env(self):
+        for inc in ('totk_moving_cam.inc', 'totk_moving_obj.inc'):
+            self.assertIn('TOTK_MFX_MOVING_LOG', (GFX / inc).read_text(), inc)
+
+
+@unittest.skipUnless(sys.platform == 'darwin', 'Metal runs on macOS')
+class Probe(unittest.TestCase):
+    def _run_probe(self, extra_flags):
+        compiler = shutil.which('clang')
+        if not compiler:
+            self.skipTest('clang is required')
+        with tempfile.TemporaryDirectory() as directory:
+            executable, source = Path(directory) / 'moving', Path(directory) / 'mfx_mv.metal'
+            source.write_text(mfx_source())
+            build = subprocess.run([compiler, '-fobjc-arc', '-Wall', '-Wextra', '-Werror', *extra_flags,
+                                    '-I' + str(GFX), str(ROOT / 'tests/moving_probe.m'),
+                                    '-framework', 'Foundation', '-framework', 'Metal', '-o', str(executable)],
+                                   capture_output=True, text=True, timeout=120)
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            run = subprocess.run([str(executable), str(source)], capture_output=True, text=True, timeout=60)
+            if run.returncode == 77:
+                self.skipTest('no Metal device')
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertEqual(run.stdout.count(' ok '), 25, run.stdout)
+
+    def _run_obj_probe(self, extra_flags):
+        compiler = shutil.which('clang')
+        if not compiler:
+            self.skipTest('clang is required')
+        with tempfile.TemporaryDirectory() as directory:
+            executable = Path(directory) / 'moving_obj'
+            build = subprocess.run([compiler, '-fobjc-arc', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+                                    *extra_flags, '-I' + str(GFX), '-I' + str(GFX / 'include'),
+                                    str(ROOT / 'tests/moving_obj_probe.m'),
+                                    '-framework', 'Foundation', '-framework', 'Metal', '-o', str(executable)],
+                                   capture_output=True, text=True, timeout=120)
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            base_env = {k: v for k, v in os.environ.items() if k != 'TOTK_MFX_MOVING_LOG'}
+            for mode, want_ok, env in (
+                ('alloc_fail_1', 4, base_env),
+                ('alloc_fail_2', 4, base_env),
+                ('match_and_logs', 5, base_env),
+                ('logs_enabled', 2, {**base_env, 'TOTK_MFX_MOVING_LOG': '1'}),
+            ):
+                run = subprocess.run([str(executable), mode], capture_output=True, text=True, timeout=60, env=env)
+                self.assertEqual(run.returncode, 0, f'{mode}: {run.stdout}{run.stderr}')
+                self.assertEqual(run.stdout.count(' ok '), want_ok, f'{mode}: {run.stdout}')
+
+    def _run_slot_probe(self, extra_flags):
+        compiler = shutil.which('clang')
+        if not compiler:
+            self.skipTest('clang is required')
+        with tempfile.TemporaryDirectory() as directory:
+            executable = Path(directory) / 'moving_slot'
+            build = subprocess.run([compiler, '-fobjc-arc', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+                                    *extra_flags, '-I' + str(GFX), str(ROOT / 'tests/moving_slot_probe.m'),
+                                    '-framework', 'Foundation', '-framework', 'Metal', '-framework', 'MetalFX',
+                                    '-framework', 'QuartzCore', '-o', str(executable)],
+                                   capture_output=True, text=True, timeout=120)
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            run = subprocess.run([str(executable)], capture_output=True, text=True, timeout=60)
+            if run.returncode == 77:
+                self.skipTest('no Metal 4 MetalFX device')
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertGreaterEqual(run.stdout.count(' ok '), 20, run.stdout)
+
+    def test_probe(self):
+        self._run_probe(['-DGAME_BOTW=1', '-DGAME_BOTW190=1'])
+
+    def test_obj_alloc_and_matching(self):
+        self._run_obj_probe(['-DGAME_BOTW=1', '-DGAME_BOTW190=1'])
+
+    def test_mfx_slot_reservation(self):
+        self._run_slot_probe(['-DGAME_BOTW=1', '-DGAME_BOTW190=1'])
+
+    def test_metal_kernels_compile_offline(self):
+        compiler = shutil.which('clang')
+        xcrun = shutil.which('xcrun')
+        if not compiler or not xcrun:
+            self.skipTest('clang and xcrun are required')
+        with tempfile.TemporaryDirectory() as directory:
+            dumper_c = Path(directory) / 'dump_msl.c'
+            dumper = Path(directory) / 'dump_msl'
+            dumper_c.write_text(
+                '#include <stdio.h>\n'
+                '#include "taa_kernels.h"\n'
+                '#include "totk_moving.h"\n'
+                'int main(int argc, char **argv) {\n'
+                '  if (argc > 1 && argv[1][0] == \'m\') fputs(mfx_moving_msl, stdout);\n'
+                '  else { fputs(taa_kernels_msl, stdout); fputs(taa_moving_msl, stdout); }\n'
+                '  return 0;\n'
+                '}\n'
+            )
+            build = subprocess.run(
+                [compiler, '-std=c11', '-Wall', '-Wextra', '-Werror', '-DGAME_BOTW=1', '-DGAME_BOTW190=1',
+                 '-I' + str(GFX), str(dumper_c), '-o', str(dumper)],
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            mfx_msl = mfx_source() + subprocess.check_output([str(dumper), 'm'], text=True, timeout=30)
+            taa_msl = subprocess.check_output([str(dumper), 't'], text=True, timeout=30)
+            for name, msl in (('mfx_mv_moving', mfx_msl), ('taa_mv_moving', taa_msl)):
+                metal_path = Path(directory) / f'{name}.metal'
+                air_path = Path(directory) / f'{name}.air'
+                metal_path.write_text(msl)
+                res = subprocess.run(
+                    [xcrun, '-sdk', 'macosx', 'metal', '-c', str(metal_path), '-o', str(air_path)],
+                    capture_output=True, text=True, timeout=120)
+                self.assertEqual(res.returncode, 0, f'{name}: {res.stdout}{res.stderr}')
+                self.assertEqual(res.stderr.strip(), '', f'{name} warnings: {res.stderr}')
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -24,6 +24,9 @@ id<MTLTexture> mfx_ui_target(id<MTLDevice> dev, NSUInteger w, NSUInteger h);
 void mfx_note_scene(void);
 void mfx_note_depth(id<MTLTexture> depth);
 void mfx_note_camera(const float *cam, int n);
+/* Breath of the Wild 1.9.0 on the Mac (totk_moving.h): this frame's second camera, and the objects that moved on their own. */
+void mfx_note_camera_alt(const float *cam);
+void mfx_note_objects(const double *step, const int *cam, const double *lo, const double *hi, int n);
 id<MTLResidencySet> mfx_residency(void);   // our textures; the queue adds it once
 // At the game's present. prepare: checks this frame's inputs and returns the output slot of the interpolated frame
 // between the previous and this frame, or -1 (first frame, missing input, scene cut; state already advanced). frame_s:
@@ -35,6 +38,7 @@ int mfx_frame_prepare(double frame_s);
 NSArray *mfx_frame_encode(id<MTL4CommandBuffer> cb, int slot, id<MTL4CounterHeap> heap, NSUInteger stamp);   // heap: timestamps at stamp / stamp+1 around MetalFX (may be nil)
 void mfx_note_gpu(double ms);   // GPU time of one interpolation, for the statistics line
 void mfx_frame_abort(void);
+void mfx_slot_release(int slot);   // releases a slot reserved by mfx_frame_prepare once its GPU submission completes
 id<MTLTexture> mfx_output(int slot);   // RGBA8Unorm view of the sRGB output, like the swapchain textures; with HDR the RGBA16F output itself
 void mfx_stats(char *out, size_t n);
 void mfx_mv_log(void);

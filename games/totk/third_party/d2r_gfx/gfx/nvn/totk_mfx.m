@@ -32,6 +32,10 @@
 #include "totk_mfx.h"
 #include "nvn_counted.h"
 #include <TargetConditionals.h>
+#if defined(GAME_BOTW190) && !TARGET_OS_IPHONE
+#define MFX_MOVING 1   // a second camera and moving objects in the motion (totk_moving.h)
+#include "totk_moving.h"
+#endif
 
 #define MLOG(...) do { fprintf(stderr, "[dm] [nvn-mtl] [mfx] " __VA_ARGS__); fputc('\n', stderr); } while (0)
 #define MDIE(...) do { char mdie_[600]; snprintf(mdie_, sizeof mdie_, __VA_ARGS__); MLOG("FATAL %s", mdie_); mng_abort("exit-metal-fatal", "%s", mdie_); } while (0)
@@ -54,6 +58,7 @@ int mfx_frame_prepare(double frame_s) { (void)frame_s; return -1; }
 NSArray *mfx_frame_encode(id<MTL4CommandBuffer> cb, int slot, id<MTL4CounterHeap> heap, NSUInteger stamp) { (void)cb; (void)slot; (void)heap; (void)stamp; return nil; }
 void mfx_note_gpu(double ms) { (void)ms; }
 void mfx_frame_abort(void) {}
+void mfx_slot_release(int slot) { (void)slot; }
 id<MTLTexture> mfx_output(int slot) { (void)slot; return nil; }
 void mfx_stats(char *out, size_t n) { snprintf(out, n, "not available on visionOS"); }
 void mfx_mv_log(void) {}
@@ -77,7 +82,11 @@ static struct {
     int scene_ok, cam_ok;          // this frame
     __weak id<MTLTexture> depth;   // this frame's G-buffer depth (owned by the game's texture table)
     double cam[84], prev_cam[84];
-    int prev_ok, hist_ok, slot;    // prev_ok: scene[cur ^ 1] / prev_cam hold the previous frame; hist_ok: MetalFX saw it
+#ifdef MFX_MOVING
+    mov_state mov; int mov_on; id<MTLComputePipelineState> mv_moving_ps;   // mov_on: the prepared frame runs mfx_mv_moving
+#endif
+    int prev_ok, hist_ok, slot, reserved_slot;    // prev_ok: scene[cur ^ 1] / prev_cam hold the previous frame; hist_ok: MetalFX saw it; reserved_slot: prepared slot awaiting encode/abort
+    _Atomic int slot_busy[MFX_OUT];   // 1 while reserved by prepare or in flight on the GPU (released by abort or mfx_slot_release)
     double yflip;                  // clip-space y of the game: +1 = top row (TOTK_MFX_YFLIP=-1 tries the other way)
     id<MTLTexture> enc_depth;      // depth of a prepared frame, until it is encoded
     int scene_ok_was, cam_ok_was;
@@ -87,7 +96,7 @@ static struct {
     uint64_t frames, made, skip_input, skip_first, skip_cut, skip_busy, miss[4];   // miss: scene, camera, depth, UI
     double gpu_ms[300]; int ngpu;   // GPU time of the last interpolations (MetalFX part)
     double last_prepare_s, dt;      // time of the previous game frame's prepare; this pair's interval (MetalFX deltaTime)
-} g;
+} g = { .reserved_slot = -1 };
 /* Flag mfx_mv_dyn (default on): pixels that are not still world get no screen motion instead of the camera's. */
 static _Atomic int g_mv_dyn = 1;
 void mfx_set_mv_dyn(int on) { atomic_store(&g_mv_dyn, on != 0); MLOG("[flag] mfx_mv_dyn = %d: %s", on != 0, on ? "moving pixels get no camera motion" : "camera motion everywhere"); }
@@ -206,6 +215,10 @@ void mfx_note_camera(const float *c, int n) {
     for (int i = 0; i < 84; i++) g.cam[i] = c[i];
     g.cam_ok = c[56] > 0 && c[57] > c[56] && c[62] > 0 && c[70] > 0;   // near, far, aspect, vertical field of view (radians)
 }
+#ifdef MFX_MOVING
+void mfx_note_camera_alt(const float *c) { mov_note_camera(&g.mov, c); }
+void mfx_note_objects(const double *step, const int *cam, const double *lo, const double *hi, int n) { mov_note_objects(&g.mov, step, cam, lo, hi, n); }
+#endif
 
 static void ensure_fi(NSUInteger iw, NSUInteger ih) {
     if (g.fi && g.in_w == iw && g.in_h == ih && g.fi.colorTextureFormat == g.scene_fmt && g.fi.outputTextureFormat == g.out_fmt && g.fi.outputWidth == g.out_w && g.fi.outputHeight == g.out_h) return;
@@ -274,10 +287,16 @@ static void ensure_fi(NSUInteger iw, NSUInteger ih) {
         id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"mfx_mv"] : nil;
         g.mv_ps = fn ? mtl_counted_compute(g.dev, fn, &e) : nil;
         if (!g.mv_ps) MDIE("motion vector kernel: %s", e.localizedDescription.UTF8String);
-        MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 1; ad.maxTextureBindCount = 3;
+#ifdef MFX_MOVING
+        lib = mtl_counted_library(g.dev, [@(src) stringByAppendingString:@(mfx_moving_msl)], o, &e);
+        fn = lib ? [lib newFunctionWithName:@"mfx_mv_moving"] : nil;
+        g.mv_moving_ps = fn ? mtl_counted_compute(g.dev, fn, &e) : nil;
+        if (!g.mv_moving_ps) MLOG("moving objects' motion not available, the camera's only: %s", e.localizedDescription.UTF8String);
+#endif
+        MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 2; ad.maxTextureBindCount = 3;
         for (int i = 0; i < MFX_OUT; i++) {
             g.mv_args[i] = [g.dev newArgumentTableWithDescriptor:ad error:&e]; if (!g.mv_args[i]) MDIE("argument table: %s", e.localizedDescription.UTF8String);
-            g.mv_par[i] = [g.dev newBufferWithLength:256 options:MTLResourceStorageModeShared]; [g.rs addAllocation:g.mv_par[i]];
+            g.mv_par[i] = [g.dev newBufferWithLength:1024 options:MTLResourceStorageModeShared]; [g.rs addAllocation:g.mv_par[i]];   // struct P; struct X (totk_moving.h) at 256
         }
         [g.rs commit];
         g.fence = [g.dev newFence];
@@ -313,8 +332,36 @@ static int camera_cut(void) {
     return sqrt(dx * dx + dy * dy + dz * dz) > 8.0 || f < cos(25.0 * M_PI / 180.0);
 }
 
+/* The second camera and the objects are noted again each frame; keep: this frame's camera is the next one's previous
+   (as g.prev_cam; an aborted frame clears g.prev_ok, and the frame after it starts afresh). */
+static void mov_end(int keep) {
+#ifdef MFX_MOVING
+    if (keep) mov_frame_done(&g.mov); else g.mov.prev_ok = 0;
+    mov_frame_clear(&g.mov);
+#else
+    (void)keep;
+#endif
+}
+static int mfx_slot_reserve(void) {
+    for (int i = 0; i < MFX_OUT; i++) {
+        int cand = (g.slot + 1 + i) % MFX_OUT;
+        if (!atomic_load_explicit(&g.slot_busy[cand], memory_order_acquire)) {
+            atomic_store_explicit(&g.slot_busy[cand], 1, memory_order_relaxed);
+            g.slot = cand;
+            g.reserved_slot = cand;
+            return cand;
+        }
+    }
+    return -1;
+}
+void mfx_slot_release(int s) {
+    if (s < 0 || s >= MFX_OUT) MDIE("mfx_slot_release: invalid slot %d", s);
+    if (!atomic_load_explicit(&g.slot_busy[s], memory_order_acquire)) MDIE("mfx_slot_release: slot %d not busy", s);
+    atomic_store_explicit(&g.slot_busy[s], 0, memory_order_release);
+}
 int mfx_frame_prepare(double frame_s) {
     g.frames++;
+    if (g.reserved_slot >= 0) { mfx_slot_release(g.reserved_slot); g.reserved_slot = -1; }
     id<MTLTexture> depth = g.depth;
     int ok = g.scene_ok && g.cam_ok && depth && g.ui;
     /* MetalFX deltaTime: the real interval between the two game frames (20 ms at 100 Hz when the game keeps up), else the
@@ -322,39 +369,65 @@ int mfx_frame_prepare(double frame_s) {
     double now = CACurrentMediaTime(), dt = g.last_prepare_s > 0 ? now - g.last_prepare_s : frame_s;
     g.last_prepare_s = now; g.dt = dt > 1.0 / 250 && dt < 0.1 ? dt : frame_s > 0 ? frame_s : 1.0 / 30;
     g.scene_ok_was = g.scene_ok; g.cam_ok_was = g.cam_ok; g.scene_ok = g.cam_ok = 0; g.depth = nil;
+#ifdef MFX_MOVING
+    g.mov_on = 0;
+#endif
     if (!ok) {
+        mov_end(0);
         g.skip_input++; g.miss[0] += !g.scene_ok_was; g.miss[1] += !g.cam_ok_was; g.miss[2] += !depth; g.miss[3] += !g.ui;
         g.prev_ok = g.hist_ok = 0; return -1;
     }
     ensure_fi(depth.width, depth.height);
 #if defined(GAME_SPLR) && !TARGET_OS_IPHONE
-    if (!g.fi) { g.prev_ok = g.hist_ok = 0; return -1; }
+    if (!g.fi) { g.prev_ok = g.hist_ok = 0; mov_end(0); return -1; }
 #endif
     if (!g.prev_ok || camera_cut()) {
         if (g.prev_ok) g.skip_cut++; else g.skip_first++;
-        memcpy(g.prev_cam, g.cam, sizeof g.cam); g.cur ^= 1; g.prev_ok = 1; g.hist_ok = 0;
+        memcpy(g.prev_cam, g.cam, sizeof g.cam); g.cur ^= 1; g.prev_ok = 1; g.hist_ok = 0; mov_end(1);
         return -1;
     }
     double vc[16], vp[16], ic[16], m[16];
     for (int i = 0; i < 16; i++) { vc[i] = g.cam[12 + i]; vp[i] = g.prev_cam[12 + i]; }
-    if (!inv4(vc, ic)) { g.skip_input++; g.prev_ok = g.hist_ok = 0; return -1; }
+    if (!inv4(vc, ic)) { g.skip_input++; g.prev_ok = g.hist_ok = 0; mov_end(0); return -1; }
     mul4(vp, ic, m);
-    int s = g.slot = (g.slot + 1) % MFX_OUT;
+    // Reserve a free slot before writing shared P / X parameter buffers so an in-flight submission is never overwritten.
+    int s = mfx_slot_reserve();
+    if (s < 0) { g.prev_ok = g.hist_ok = 0; mov_end(0); g.skip_busy++; return -1; }
     float *par = g.mv_par[s].contents;
     for (int c = 0; c < 4; c++) for (int r = 0; r < 4; r++) par[c * 4 + r] = (float)m[r * 4 + c];   // float4x4 is column-major
     par[16] = (float)depth.width; par[17] = (float)depth.height; par[18] = 1.0f / depth.width; par[19] = 1.0f / depth.height; par[20] = (float)g.yflip;
     par[21] = atomic_load(&g_mv_dyn) && g.pdepth_frame && g.pdepth_frame == g.frames - 1 ? 1.0f : 0.0f;   // the previous game frame's depth is there
+#ifdef MFX_MOVING
+    if (par[21] > 0 && g.mv_moving_ps) g.mov_on = mov_fill(par + 64, &g.mov, g.cam, g.prev_cam, g.yflip);
+#endif
+    mov_end(1);
     g.enc_depth = depth;
     return s;
 }
-void mfx_frame_abort(void) { g.enc_depth = nil; g.prev_ok = g.hist_ok = 0; g.skip_busy++; }
+void mfx_frame_abort(void) {
+    if (g.reserved_slot >= 0) { mfx_slot_release(g.reserved_slot); g.reserved_slot = -1; }
+#ifdef MFX_MOVING
+    g.mov.prev_ok = 0;
+#endif
+    g.enc_depth = nil; g.prev_ok = g.hist_ok = 0; g.skip_busy++;
+}
 NSArray *mfx_frame_encode(id<MTL4CommandBuffer> cb, int s, id<MTL4CounterHeap> heap, NSUInteger stamp) {
+    if (s < 0 || s >= MFX_OUT) MDIE("mfx_frame_encode: invalid slot %d", s);
+    if (g.reserved_slot >= 0) {
+        if (s != g.reserved_slot || !atomic_load_explicit(&g.slot_busy[s], memory_order_acquire))
+            MDIE("mfx_frame_encode: slot %d does not match reserved slot %d", s, g.reserved_slot);
+        g.reserved_slot = -1;
+    }
     id<MTLTexture> depth = g.enc_depth; g.enc_depth = nil; g.last_depth = depth; g.last_slot = s;
     [g.mv_args[s] setTexture:depth.gpuResourceID atIndex:0]; [g.mv_args[s] setTexture:g.mv.gpuResourceID atIndex:1]; [g.mv_args[s] setAddress:g.mv_par[s].gpuAddress atIndex:0];
     [g.mv_args[s] setTexture:g.pdepth.gpuResourceID atIndex:2];
     id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
     [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];   // the game's frame is done
-    [e setComputePipelineState:g.mv_ps]; [e setArgumentTable:g.mv_args[s]];
+    id<MTLComputePipelineState> motion = g.mv_ps;
+#ifdef MFX_MOVING
+    if (g.mov_on) { motion = g.mv_moving_ps; [g.mv_args[s] setAddress:g.mv_par[s].gpuAddress + 256 atIndex:1]; }
+#endif
+    [e setComputePipelineState:motion]; [e setArgumentTable:g.mv_args[s]];
     [e dispatchThreads:MTLSizeMake(depth.width, depth.height, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
     [e updateFence:g.fence afterEncoderStages:MTLStageDispatch];
     // this frame's depth for the next one's still-world test, once the motion has read the previous one
