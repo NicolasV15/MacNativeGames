@@ -1,6 +1,7 @@
 /* nvn_present_repeat.h with the hold, on simulated timelines: a locked 60 on its own clock, handed over with jitter, late
-   frames and a heavy stretch, on displays of several rates. Prints one line a case; exits 1 when a picture waits longer than
-   one picture's time, or a late frame's delay is not given back. */
+   frames and a heavy stretch, on displays of several rates. Also verifies that a 5-frame rolling mean real-time frame step
+   (ns2_edition_patches.h) tracks the game's real 60 Hz presents at 1.000x real-time regardless of repeated display refreshes.
+   Prints one line a case; exits 1 when a picture waits longer than one picture's time, or a late frame's delay is not given back. */
 #include <stdio.h>
 #include <stdlib.h>
 #include "nvn_present_repeat.h"
@@ -13,9 +14,22 @@ int main(void) {
     static const char *names[] = {"steady", "every 40th late", "ten heavy seconds, then steady", "three late in a row"};
     for (int hz = 120; hz <= 240; hz += 60) for (int c = 0; c < 4; c++) {
         srand(7); enum { N = 6000 }; static double in[N]; const double T = 1.0 / hz;
+        double win[5] = {0}, game_time = 0; unsigned wn = 0, wi = 0;
         for (int i = 0; i < N; i++) {
             double late = c == 1 && i % 40 == 0 ? 0.014 : c == 2 && i > 1000 && i < 1600 && i % 3 == 0 ? 0.020 : c == 3 && i >= 1000 && i < 1003 ? 0.015 * (i - 999) : 0;
-            in[i] = i * P + 0.0045 + (u() - 0.5) * 0.004 + late; if (i && in[i] < in[i - 1]) in[i] = in[i - 1] + 1e-5; }
+            in[i] = i * P + 0.0045 + (u() - 0.5) * 0.004 + late; if (i && in[i] < in[i - 1]) in[i] = in[i - 1] + 1e-5;
+            if (i > 0) {
+                double dt = in[i] - in[i - 1];
+                if (dt > 0.25 || dt < 0.001) { wn = wi = 0; }
+                else {
+                    if (dt > 1.0 / 15.0) dt = 1.0 / 15.0;
+                    win[wi++ % 5] = dt; if (wn < 5) wn++;
+                    double sum = 0; for (unsigned j = 0; j < wn; j++) sum += win[j];
+                    game_time += sum / wn;
+                }
+            }
+        }
+        double speed_ratio = game_time / (in[N - 1] - in[0]);
         nvn_hold_state h = {0}; nvn_give_back g = {0}; int next = 0, last = -1, shown = 0, uneven = 0, dropped = 0, early = 0; double up = 0, worst = 0, tail = 0, first = 0; int nt = 0, nf = 0;
         for (long k = 1; next < N || last < N - 1; k++) {
             double now = k * T, tts = now + 2 * T; while (next < N && in[next] <= now) next++;
@@ -27,10 +41,11 @@ int main(void) {
             if (n > 200 && n < 900) { first += wait; nf++; } if (n > N - 1500) { tail += wait; nt++; }
             nvn_give_back_note(&g, wait, 2 * T, T); nvn_hold_note_first(&h, tts, n + 1); nvn_hold_note_game(&h, tts, n + 1); up = tts; last = n;
         }
-        printf("%3d Hz %-31s uneven %4d of %d, dropped %3d, given back %2d; wait: worst %4.1f ms, start %4.1f, end %4.1f\n", hz, names[c], uneven, shown, dropped, early, worst * 1e3, first / nf * 1e3, tail / nt * 1e3);
+        printf("%3d Hz %-31s uneven %4d of %d, dropped %3d, given back %2d; wait: worst %4.1f ms, start %4.1f, end %4.1f; speed %.4fx\n", hz, names[c], uneven, shown, dropped, early, worst * 1e3, first / nf * 1e3, tail / nt * 1e3, speed_ratio);
         if (worst > P + 0.0005) { puts("FAIL a picture waited longer than one picture's time"); bad = 1; }
         if (c != 1 && tail / nt > first / nf + T + 0.002) { puts("FAIL the delay stayed"); bad = 1; }
         if (c == 0 && uneven > shown / 200) { puts("FAIL a steady game is shown unevenly"); bad = 1; }
+        if ((c == 0 || c == 3) && fabs(speed_ratio - 1.0) > 0.002) { puts("FAIL real-time frame step drifted"); bad = 1; }
     }
     /* the display's queue: every copy waits for a drawable, so a queue a picture too long stays so while every refresh is filled */
     for (int hz = 120; hz <= 240; hz += 60) for (int fix = 0; fix < 2; fix++) {

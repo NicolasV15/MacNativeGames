@@ -48,6 +48,18 @@ class HoldSimulation(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(json.loads(run.stdout)['status'], 'pass', run.stderr)
 
+    def test_probe_builds_and_passes_for_totk2_oot_and_ns1(self):
+        for name, flags in (('totk2', ['-DGAME_TOTK2=1', '-DGAME_NS2=1']),
+                            ('oot', ['-DGAME_OOT=1']),
+                            ('totk_ns1', [])):
+            with self.subTest(name):
+                exe = Path(self.tmp.name) / f'probe_{name}'
+                subprocess.run(['xcrun', 'clang', '-std=c11', '-Wall', '-Wextra', '-Werror', f'-I{NVN}',
+                                *flags, str(ROOT / 'tests/present_hold_probe.c'), '-o', str(exe)], check=True)
+                run = subprocess.run([str(exe)], capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(json.loads(run.stdout)['status'], 'pass', run.stderr)
+
     def test_the_old_callback_fails_the_same_checks(self):
         run = subprocess.run([str(self.probe), '--old'], capture_output=True, text=True)
         result = json.loads(run.stdout)
@@ -89,10 +101,15 @@ class HoldWiring(unittest.TestCase):
         self.assertIn('atomic_load(&g_link_paced_ticks)}', function_body(self.mtl, 'uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {'))
 
     def test_own_clock_at_60_is_promotion_only(self):
-        """30 a second stays on the refreshes (measured worse by our clock), as does every other game and display."""
+        """30 a second stays on the refreshes (measured worse by our clock); enabled by default for OOT and TOTK NS2 on ProMotion only."""
         self.assertIn('(r == 60 && g_paced_hz == 120 && own_clock_on() && !nvn_even_rate_now() && mtl_display_holds_any())', function_body(self.hle, 'static int mfx_own_clock(void) {'))
-        self.assertIn('#ifdef GAME_OOT\nenum { OWN_CLOCK_DEFAULT = 1 };\n#else\nenum { OWN_CLOCK_DEFAULT = 0 };\n#endif', self.hle)
+        self.assertIn('#if defined(GAME_OOT) || defined(GAME_TOTK2)\nenum { OWN_CLOCK_DEFAULT = 1 };\n#else\nenum { OWN_CLOCK_DEFAULT = 0 };\n#endif', self.hle)
         self.assertIn('front_display_holds_80() && mtl_display_hz() == 120', function_body(self.mtl, 'int mtl_display_holds_any(void) {'))
+        front = (ROOT / 'games/totk/runtime/frontend.m').read_text()
+        self.assertIn('int front_display_holds_80(void){return atomic_load(&windowDisplayHolds80);}', front)
+        self.assertIn('int front_display_variable(void){return atomic_load(&windowDisplayVariable);}', front)
+        self.assertIn('atomic_store(&windowDisplayHolds80,screen_holds_80(scr));', function_body(front, 'static void note_window_screen(void){'))
+        self.assertIn('atomic_store(&windowDisplayVariable,scr&&scr.maximumRefreshInterval>scr.minimumRefreshInterval+1e-5);', function_body(front, 'static void note_window_screen(void){'))
 
     def test_switches(self):
         self.assertIn('getenv("DM_PRESENT_HOLD")', self.mtl)

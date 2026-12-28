@@ -3230,10 +3230,11 @@ void runtime_phone_fps_set(int fps) { atomic_store(&g_phone_hold30, fps == 30); 
 #include "totk_fps_limit.h"
 static _Atomic int g_fps_lock;
 /* The unlocked frame rate on a ProMotion display, held at the fastest rate the display shows evenly and the machine keeps up
-   with: 120, 80, 60, 48 or 40 (nvn_even_rate.h). Default on in Ocarina of Time only for now (PR #2666); TOTK_EVEN_RATE=0 / 1,
-   flag even_rate. A frame lock, MetalFX interpolation, non-uncapped runs and automated benchmarks (TOTK_BENCH_FRAMES) are left alone. */
+   with: 120, 80, 60, 48 or 40 (nvn_even_rate.h). Default on in Ocarina of Time (#2666) and Tears of the Kingdom NS2;
+   TOTK_EVEN_RATE=0 / 1, flag even_rate. A frame lock, MetalFX interpolation, non-uncapped runs and automated benchmarks
+   (TOTK_BENCH_FRAMES) are left alone. */
 #include "nvn_even_rate.h"
-#ifdef GAME_OOT
+#if defined(GAME_OOT) || defined(GAME_TOTK2)
 enum { EVEN_RATE_DEFAULT = 1 };
 #else
 enum { EVEN_RATE_DEFAULT = 0 };
@@ -3291,7 +3292,7 @@ static int uncapped_now(void) { int m = mfx_enabled(); return g_uncapped && !gam
 /* 60 a second (the 60 lock, 60+60) on a ProMotion display too (PR #2665): by the refreshes, macOS showed every second picture 4 ms
    late for tens of seconds (12.5 + 20.8 ms) with the GPU half idle, and 60+60 lost real pictures. 30+30 got worse (22 % uneven
    against none) and stays on the refreshes. TOTK_OWN_CLOCK=0 / 1, flag own_clock. */
-#ifdef GAME_OOT
+#if defined(GAME_OOT) || defined(GAME_TOTK2)
 enum { OWN_CLOCK_DEFAULT = 1 };
 #else
 enum { OWN_CLOCK_DEFAULT = 0 };
