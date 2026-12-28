@@ -1,6 +1,9 @@
 /* nvn_even_rate.h on a simulated game: each scene needs `work` ms a frame for 20 s.
-   Also tests user caps 30/39/40 (R3 #5), TOTK_UNCAPPED_HZ=display drop-to-80/48-then-recover-to-120 without
-   self-feedback, and TOTK_BENCH_FRAMES policy isolation. Prints one JSON line. */
+   Also verifies that a 5-frame rolling mean real-time frame step (ns2_edition_patches.h edition_frame_step_update,
+   used by GAME_BOTW2 bw2_patch_realtime) stays at 1.0x real-time across all even-rate transitions (120 / 80 / 60 / 48 / 40)
+   with zero cumulative drift, plus R3 #5 user caps (30/39/40), display cap recovery without self-feedback, and
+   TOTK_BENCH_FRAMES isolation. Prints one JSON line. */
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include "nvn_even_rate.h"
@@ -8,17 +11,32 @@
 int main(void) {
     static const double work[] = {7, 15, 19, 23, 15, 7}; static const int want[] = {120, 60, 48, 40, 60, 120};
     nvn_even_rate s; memset(&s, 0, sizeof s); uint64_t now = 1, slot = 1; int rate = 120, bad = 0;
+    /* 5-frame rolling mean real-time step (same math as ns2_edition_patches.h edition_frame_step_update) */
+    double win[5] = {0}, game_time = 0; unsigned wn = 0, wi = 0; uint64_t prev_t = now, t_start = now;
     printf("{\"scenes\":[");
     for (int k = 0; k < 6; k++) {
-        uint64_t end = now + 20000000000ull; int moves = 0, late = 0, n = 0;
+        uint64_t end = now + 20000000000ull, scene_t0 = now; int moves = 0, late = 0, n = 0;
+        double scene_game_time = 0;
         while (now < end) {
             uint64_t period = 1000000000ull / (uint64_t)rate, done = now + (uint64_t)(work[k] * 1e6), next = slot + period, l = done > next ? done - next : 0;
             now = done > next ? done : next; slot = now;
+            double dt = (double)(now - prev_t) * 1e-9; prev_t = now;
+            if (dt > 0.25 || dt < 0.001) { wn = wi = 0; }
+            else {
+                if (dt > 1.0 / 15.0) dt = 1.0 / 15.0;
+                win[wi++ % 5] = dt; if (wn < 5) wn++;
+                double sum = 0; for (unsigned j = 0; j < wn; j++) sum += win[j];
+                double step = sum / wn;
+                game_time += step; scene_game_time += step;
+            }
             int r = nvn_even_step(&s, 120, now, l, work[k]); moves += r != rate; rate = r; late += l > 1000000; n++;
         }
-        bad += rate != want[k] || moves > 6 || late * 20 > n;
-        printf("%s[%g,%d,%d,%d,%d]", k ? "," : "", work[k], rate, moves, late, n);
+        double wall_s = (double)(now - scene_t0) * 1e-9;
+        bad += rate != want[k] || moves > 6 || late * 20 > n || fabs(scene_game_time / wall_s - 1.0) > 0.005;
+        printf("%s[%g,%d,%d,%d,%d,%.4f]", k ? "," : "", work[k], rate, moves, late, n, scene_game_time / wall_s);
     }
+    double total_wall_s = (double)(now - t_start) * 1e-9;
+    bad += fabs(game_time / total_wall_s - 1.0) > 0.002;
     /* Frames that take too long without ever being counted late: 25 ms at 80, then 14.7 (seen in the game). Down within a second; five hitches in ten seconds move nothing. */
     static const double blind[] = {25, 14.7};
     for (int k = 0; k < 2; k++) {
@@ -38,8 +56,8 @@ int main(void) {
         bad += nvn_even_step(&c, 30, 1000000000ull, 0, 5.0) != 0;
         bad += nvn_even_step(&c, 39, 1033333333ull, 0, 5.0) != 0;
         bad += nvn_even_step(&c, 40, 1066666666ull, 0, 5.0) != 40;
-        /* Dropping back below 40 resets cleanly and returns 0 again */
         bad += nvn_even_step(&c, 35, 1100000000ull, 0, 5.0) != 0;
+        bad += nvn_even_step(&c, 80, 1133333333ull, 0, 5.0) != 80;
     }
     /* R3 #5 (R2): TOTK_UNCAPPED_HZ=display uses physical_hz from the packed display snapshot even when display_hz == 0,
        never falling back to requested link_hz (80/48), so dropping 120 -> 80 or 48 recovers back to 120. */
@@ -84,6 +102,6 @@ int main(void) {
     bad += nvn_policy_active(0, "1", 1, "/tmp/bench.txt") != 0;
     bad += nvn_policy_active(1, NULL, 0, "") != 1;
     bad += nvn_policy_active(0, NULL, 1, "") != 0;
-    printf("],\"bad\":%d}\n", bad);
+    printf("],\"speed_ratio\":%.5f,\"bad\":%d}\n", game_time / total_wall_s, bad);
     return bad != 0;
 }

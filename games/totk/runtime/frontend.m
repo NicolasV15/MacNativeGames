@@ -18,6 +18,8 @@
 #import "mng_active.h"   /* the day's report of active players (on unless turned off in the Launcher's settings) */
 #define TOTK_HDR_FRONTEND 1
 #include "../third_party/d2r_gfx/gfx/nvn/totk_hdr.h"
+#include "../third_party/d2r_gfx/gfx/nvn/nvn_present_repeat.h"
+extern void mtl_present_lifecycle_bump(void) __attribute__((weak_import));
 #include "hdr_auto.h"
 #include "../third_party/d2r_gfx/gfx/nvn/totk_mfx_mode.h"
 #include "../third_party/d2r_gfx/gfx/nvn/fps_overlay.h"
@@ -164,6 +166,7 @@ void front_hdr_present_mode(int enabled){
   if(on)front_hdr_tag(front_hdr_tag_for(1));else{metalLayer.toneMapMode=CAToneMapModeAutomatic;metalLayer.contentsHeadroom=0;}   /* front_hdr_present_headroom keeps the tag each frame */
  }
  [CATransaction commit];
+ if(mtl_present_lifecycle_bump)mtl_present_lifecycle_bump();
  if(cs)CGColorSpaceRelease(cs);
  fprintf(stderr,"[hdr] surface %s: format %lu, color space %s\n",on?"on":"off",(unsigned long)format,metalLayer.colorspace?[(NSString *)CFBridgingRelease(CGColorSpaceCopyName(metalLayer.colorspace)) UTF8String]:"default");
 }
@@ -261,14 +264,35 @@ void *front_metal_layer(void){return (__bridge void *)metalLayer;}
    main thread at start, when the window changes screen and when a screen's parameters change (a new rate on the same
    display); the present path reads the rate every frame without asking CoreGraphics. */
 static _Atomic uint32_t windowDisplay;
-static _Atomic int windowDisplayHz;
-int front_display_hz(void){return atomic_load(&windowDisplayHz);}
+static _Atomic uint64_t windowDisplaySnap;
+static uint32_t windowDisplayGen;
+uint64_t front_display_snapshot(void){return atomic_load_explicit(&windowDisplaySnap,memory_order_acquire);}
+int front_display_hz(void){return nvn_display_snap_physical_hz(nvn_display_snap_unpack(front_display_snapshot()));}
+int front_display_holds_80(void){nvn_display_snap s=nvn_display_snap_unpack(front_display_snapshot());return s.valid?s.holds80:0;}
+int front_display_variable(void){nvn_display_snap s=nvn_display_snap_unpack(front_display_snapshot());return s.valid?s.variable:0;}
+static int screen_holds_80(NSScreen *s){
+ double lo=s.minimumRefreshInterval,hi=s.maximumRefreshInterval,step=s.displayUpdateGranularity;
+ if(!s||step<=0||hi<=lo||0.0125<lo-1e-5||0.0125>hi+1e-5)return 0;
+ double k=(0.0125-lo)/step;return fabs(k-round(k))<0.02;
+}
 static void note_window_screen(void){
- NSNumber *n=window.screen.deviceDescription[@"NSScreenNumber"];uint32_t d=n?n.unsignedIntValue:CGMainDisplayID();
+ NSScreen *scr=window.screen;
+ NSNumber *n=scr.deviceDescription[@"NSScreenNumber"];uint32_t d=n?n.unsignedIntValue:CGMainDisplayID();
  CGDisplayModeRef m=CGDisplayCopyDisplayMode(d);int hz=m?(int)(CGDisplayModeGetRefreshRate(m)+0.5):0;if(m)CGDisplayModeRelease(m);
- uint32_t was=atomic_exchange(&windowDisplay,d);int wasHz=atomic_exchange(&windowDisplayHz,hz);
+ int physHz=hz>0?hz:(scr?(int)scr.maximumFramesPerSecond:0);
+ int holds80=screen_holds_80(scr);
+ int variable=scr&&scr.maximumRefreshInterval>scr.minimumRefreshInterval+1e-5;
+ int valid=scr!=nil&&physHz>0;
+ nvn_display_snap prev=nvn_display_snap_unpack(atomic_load_explicit(&windowDisplaySnap,memory_order_relaxed));
+ uint32_t was=atomic_exchange(&windowDisplay,d);
+ int changed=was!=d||prev.display_hz!=hz||prev.physical_hz!=physHz||prev.holds80!=holds80||prev.variable!=variable||prev.valid!=valid||!windowDisplayGen;
+ if(changed){
+  windowDisplayGen++; if(!windowDisplayGen)windowDisplayGen=1;
+  atomic_store_explicit(&windowDisplaySnap,nvn_display_snap_pack(hz,physHz,holds80,variable,valid,windowDisplayGen),memory_order_release);
+  if(mtl_present_lifecycle_bump)mtl_present_lifecycle_bump();
+ }
  int fresh=vsync_link_retry(&displayLink,vsync_callback);
- if(was==d&&wasHz==hz&&!fresh)return;
+ if(!changed&&!fresh)return;
  if(displayLink&&(was!=d||fresh))CVDisplayLinkSetCurrentCGDisplay(displayLink,d);
  fprintf(stderr,"[totk] window on display %u (%d Hz%s)\n",d,hz,d==CGMainDisplayID()?", the main display":"");
 }
@@ -631,7 +655,7 @@ static void front_sync_drawable(void){
  NSView *v=window.contentView;if(!v||!metalLayer)return;
  CGFloat s=window.backingScaleFactor>0?window.backingScaleFactor:1,ts=drawable_scale();CGSize px=CGSizeMake(round(v.bounds.size.width*s*ts),round(v.bounds.size.height*s*ts));
  if(px.width<1||px.height<1||CGSizeEqualToSize(metalLayer.drawableSize,px))return;
- metalLayer.contentsScale=s;metalLayer.drawableSize=px;fprintf(stderr,"[totk] window drawable %.0fx%.0f (scale %.0f)\n",px.width,px.height,s);runtime_aspect_view(px.width,px.height);
+ metalLayer.contentsScale=s;metalLayer.drawableSize=px;if(mtl_present_lifecycle_bump)mtl_present_lifecycle_bump();fprintf(stderr,"[totk] window drawable %.0fx%.0f (scale %.0f)\n",px.width,px.height,s);runtime_aspect_view(px.width,px.height);
  front_sr_view();
  settings_window_res_view();   /* 自适应窗口分辨率: the canvas follows (settings_game.h) */
 }
@@ -661,11 +685,11 @@ void runtime_front_resize_aspect(double ratio){
 @interface TOTKWindowDelegate:NSObject<NSWindowDelegate>
 @end
 @implementation TOTKWindowDelegate
--(void)windowDidBecomeKey:(NSNotification *)n{(void)n;front_playtime_tick(NO);atomic_store(&focused,1);runtime_gamepad_focus(1);if(window.styleMask&NSWindowStyleMaskFullScreen)[(TOTKInputView *)window.contentView setCursorAutoHideEnabled:YES];runtime_oe_push_message(15);front_mouse_update();fprintf(stderr,"[totk] window gained focus\n");front_sr_window();}
--(void)windowDidResignKey:(NSNotification *)n{(void)n;front_playtime_tick(YES);atomic_store(&focused,0);[(TOTKInputView *)window.contentView setCursorAutoHideEnabled:NO];front_mouse_update();runtime_gamepad_focus(0);runtime_input_clear_window();runtime_oe_push_message(15);fprintf(stderr,"[totk] window lost focus\n");front_sr_window();}
+-(void)windowDidBecomeKey:(NSNotification *)n{(void)n;if(mtl_present_lifecycle_bump)mtl_present_lifecycle_bump();front_playtime_tick(NO);atomic_store(&focused,1);runtime_gamepad_focus(1);if(window.styleMask&NSWindowStyleMaskFullScreen)[(TOTKInputView *)window.contentView setCursorAutoHideEnabled:YES];runtime_oe_push_message(15);front_mouse_update();fprintf(stderr,"[totk] window gained focus\n");front_sr_window();}
+-(void)windowDidResignKey:(NSNotification *)n{(void)n;if(mtl_present_lifecycle_bump)mtl_present_lifecycle_bump();front_playtime_tick(YES);atomic_store(&focused,0);[(TOTKInputView *)window.contentView setCursorAutoHideEnabled:NO];front_mouse_update();runtime_gamepad_focus(0);runtime_input_clear_window();runtime_oe_push_message(15);fprintf(stderr,"[totk] window lost focus\n");front_sr_window();}
 /* The process ends with the window. Save writes go straight to the files (runtime/fs_host.c), so a close in the middle of a
    save waits (up to 15 s, the window already gone) until the game has written and committed it (runtime_fs_save_busy). */
--(void)windowWillClose:(NSNotification *)n{(void)n;const char *closeWhy=mng_window_close_reason((NSWindow *)n.object);(void)closeWhy;front_playtime_tick(YES);front_hdr_parameters_flush();
+-(void)windowWillClose:(NSNotification *)n{(void)n;if(mtl_present_lifecycle_bump)mtl_present_lifecycle_bump();const char *closeWhy=mng_window_close_reason((NSWindow *)n.object);(void)closeWhy;front_playtime_tick(YES);front_hdr_parameters_flush();
  if(totk_sr_closing)totk_sr_closing();
  [(TOTKInputView *)window.contentView setCursorAutoHideEnabled:NO];
  if(mouseHeld){mouseHeld=NO;CGAssociateMouseAndMouseCursorPosition(true);[NSCursor unhide];}
@@ -678,14 +702,14 @@ void runtime_front_resize_aspect(double ratio){
   fprintf(stderr,"[totk] save %s after %.2f s; quitting\n",runtime_fs_save_busy()?"still in progress (gave up)":"done",(runtime_now_ns()-t0)/1e9);runtime_cloud_save_quit();mng_window_closed("the window closed: %s (after the save in progress)",closeWhy);});
 }
 -(void)windowDidResize:(NSNotification *)n{(void)n;front_sync_drawable();}
--(void)windowDidEnterFullScreen:(NSNotification *)n{(void)n;[(TOTKInputView *)window.contentView setCursorAutoHideEnabled:window.isKeyWindow];front_sr_view();}
--(void)windowDidExitFullScreen:(NSNotification *)n{(void)n;[(TOTKInputView *)window.contentView setCursorAutoHideEnabled:NO];front_sr_view();}
+-(void)windowDidEnterFullScreen:(NSNotification *)n{(void)n;if(mtl_present_lifecycle_bump)mtl_present_lifecycle_bump();[(TOTKInputView *)window.contentView setCursorAutoHideEnabled:window.isKeyWindow];front_sr_view();}
+-(void)windowDidExitFullScreen:(NSNotification *)n{(void)n;if(mtl_present_lifecycle_bump)mtl_present_lifecycle_bump();[(TOTKInputView *)window.contentView setCursorAutoHideEnabled:NO];front_sr_view();}
 -(void)windowDidChangeScreen:(NSNotification *)n{(void)n;note_window_screen();front_sr_view();front_hdr_update();}
 /* Whether any part of the window can be seen (TOTK, 2026-10-16 night): macOS stops the display link's callbacks for a
    fully covered window, so presents stop and per-picture measurements of that stretch are void; a test session's log
    says when (the user working in other apps covered the test windows of the frame interpolation tests). */
 static _Atomic int windowVisible=-1;   /* -1 not known yet; read by the present path's stall lines (runtime_front_window_visible) */
-static void note_occlusion(const char *when){int v=(window.occlusionState&NSWindowOcclusionStateVisible)!=0;atomic_store(&windowVisible,v);
+static void note_occlusion(const char *when){int v=(window.occlusionState&NSWindowOcclusionStateVisible)!=0;atomic_store(&windowVisible,v);if(mtl_present_lifecycle_bump)mtl_present_lifecycle_bump();
  fprintf(stderr,"[totk] window %s%s (frame %llu)\n",v?"visible":"covered (or on another Space): no presents until it is visible again",when,(unsigned long long)dm_nvn_frame_count());
  front_sr_window();}
 -(void)windowDidChangeOcclusionState:(NSNotification *)n{(void)n;note_occlusion("");}

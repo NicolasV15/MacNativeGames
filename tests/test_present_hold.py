@@ -48,6 +48,19 @@ class HoldSimulation(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(json.loads(run.stdout)['status'], 'pass', run.stderr)
 
+    def test_probe_builds_and_passes_for_botw2_oot_botw190_and_ns1(self):
+        for name, flags in (('botw2', ['-DGAME_BOTW2=1', '-DGAME_NS2=1']),
+                            ('oot', ['-DGAME_OOT=1']),
+                            ('botw190', ['-DGAME_BOTW=1', '-DGAME_BOTW190=1']),
+                            ('totk_ns1', [])):
+            with self.subTest(name):
+                exe = Path(self.tmp.name) / f'probe_{name}'
+                subprocess.run(['xcrun', 'clang', '-std=c11', '-Wall', '-Wextra', '-Werror', f'-I{NVN}',
+                                *flags, str(ROOT / 'tests/present_hold_probe.c'), '-o', str(exe)], check=True)
+                run = subprocess.run([str(exe)], capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(json.loads(run.stdout)['status'], 'pass', run.stderr)
+
     def test_the_old_callback_fails_the_same_checks(self):
         run = subprocess.run([str(self.probe), '--old'], capture_output=True, text=True)
         result = json.loads(run.stdout)
@@ -95,12 +108,38 @@ class HoldWiring(unittest.TestCase):
         self.assertIn('!it.paced', link)
 
     def test_own_clock_at_60_is_promotion_only(self):
-        """30 a second stays on the refreshes (measured worse by our clock), as does every other game and display."""
+        """30 a second stays on the refreshes (measured worse by our clock); enabled by default for OOT and BotW NS2 on macOS ProMotion only."""
         self.assertIn('(r == 40 && g_paced_hz == 80 && pair_own_clock_on())', function_body(self.hle, 'static int mfx_own_clock(void) {'))
         self.assertIn('(r == 60 && g_paced_hz == 120 && own_clock_on() && !nvn_even_rate_now() && mtl_display_holds_any())', function_body(self.hle, 'static int mfx_own_clock(void) {'))
-        self.assertIn('#ifdef GAME_OOT\nenum { OWN_CLOCK_DEFAULT = 1 };\n#else\nenum { OWN_CLOCK_DEFAULT = 0 };\n#endif', self.hle)
+        self.assertIn('#if defined(GAME_OOT) || (defined(GAME_BOTW2) && !TARGET_OS_IPHONE)\nenum { OWN_CLOCK_DEFAULT = 1 };\n#else\nenum { OWN_CLOCK_DEFAULT = 0 };\n#endif', self.hle)
         self.assertIn('nvn_policy_active(atomic_load(&g_own_clock), getenv("TOTK_OWN_CLOCK"), OWN_CLOCK_DEFAULT, getenv("TOTK_BENCH_FRAMES"))', function_body(self.hle, 'static int own_clock_on(void) {'))
         self.assertIn('s.valid && s.holds80 && nvn_display_snap_physical_hz(s) == 120', function_body(self.mtl, 'int mtl_display_holds_any(void) {'))
+        front = (ROOT / 'games/totk/runtime/frontend.m').read_text()
+        self.assertIn('uint64_t front_display_snapshot(void){return atomic_load_explicit(&windowDisplaySnap,memory_order_acquire);}', front)
+        self.assertIn('int front_display_hz(void){return nvn_display_snap_physical_hz(nvn_display_snap_unpack(front_display_snapshot()));}', front)
+        self.assertIn('atomic_store_explicit(&windowDisplaySnap,nvn_display_snap_pack(hz,physHz,holds80,variable,valid,windowDisplayGen),memory_order_release);', function_body(front, 'static void note_window_screen(void){'))
+        self.assertIn('if(mtl_present_lifecycle_bump)mtl_present_lifecycle_bump();', function_body(front, 'static void front_sync_drawable(void){'))
+        self.assertIn('if(mtl_present_lifecycle_bump)mtl_present_lifecycle_bump();', function_body(front, 'static void note_occlusion(const char *when){'))
+
+    @unittest.skipUnless(shutil.which('xcrun'), 'needs the Xcode command line tools')
+    def test_own_clock_default_macro_per_game(self):
+        """Verify OWN_CLOCK_DEFAULT: ON for GAME_BOTW2 (macOS) and GAME_OOT, OFF for botw190, totk2, totk NS1, and iOS."""
+        start = self.hle.index('#if defined(GAME_OOT) || (defined(GAME_BOTW2) && !TARGET_OS_IPHONE)\nenum { OWN_CLOCK_DEFAULT = 1 };')
+        snippet = self.hle[start:self.hle.index('#endif', start) + len('#endif')]
+        src = (f'#include <stdio.h>\n#ifdef TEST_IOS\n#undef TARGET_OS_IPHONE\n#define TARGET_OS_IPHONE 1\n#elif !defined(TARGET_OS_IPHONE)\n#define TARGET_OS_IPHONE 0\n#endif\n'
+               f'{snippet}\nint main(void) {{ printf("%d\\n", OWN_CLOCK_DEFAULT); return 0; }}\n')
+        for name, flags, expected in (('botw2_mac', ['-DGAME_BOTW2=1', '-DGAME_NS2=1'], '1'),
+                                      ('botw2_ios', ['-DGAME_BOTW2=1', '-DGAME_NS2=1', '-DTEST_IOS=1'], '0'),
+                                      ('oot', ['-DGAME_OOT=1'], '1'),
+                                      ('botw190', ['-DGAME_BOTW=1', '-DGAME_BOTW190=1'], '0'),
+                                      ('totk2', ['-DGAME_TOTK2=1', '-DGAME_NS2=1'], '0'),
+                                      ('totk_ns1', [], '0')):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                cfile, exe = Path(tmp) / 'check.c', Path(tmp) / 'check'
+                cfile.write_text(src)
+                subprocess.run(['xcrun', 'clang', '-std=c11', '-Wall', '-Wextra', '-Werror', *flags, str(cfile), '-o', str(exe)], check=True)
+                out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.strip()
+                self.assertEqual(out, expected)
 
     def test_switches(self):
         self.assertIn('getenv("DM_PRESENT_HOLD")', self.mtl)

@@ -23930,7 +23930,12 @@ int nvn_even_link_rate(void);   // hle_nvn.c
 static int mtl_link_hz_for_snap(nvn_display_snap s) {
 #if TARGET_OS_OSX
     int even = (s.valid && s.holds80 && nvn_display_snap_physical_hz(s) == 120) ? nvn_even_link_rate() : 0;
-    return nvn_resolve_link_hz(s, even, pair_link_on(), mfx_enabled() == MFX_40);
+#if defined(GAME_OOT) || defined(GAME_BOTW2)
+    int pair_on = pair_link_on();
+#else
+    int pair_on = 0;
+#endif
+    return nvn_resolve_link_hz(s, even, pair_on, mfx_enabled() == MFX_40);
 #else
     return nvn_display_snap_physical_hz(s);
 #endif
@@ -24513,7 +24518,7 @@ static nvn_repeat_state g_repeat = { .last_ring = -1 }; static uint64_t g_repeat
 static nvn_give_back g_give_back; static nvn_drain g_drain; static uint64_t g_give_back_n, g_drain_n;   // g_pq_mu
 static uint32_t g_disp_gen_seen;   // g_pq_mu: last observed display snapshot generation
 static _Atomic uint64_t g_link_late_ns;   // how far past its refresh the last frame started (nvn_even_rate.h)
-#ifdef GAME_OOT
+#if defined(GAME_OOT) || (defined(GAME_BOTW2) && !TARGET_OS_IPHONE)
 enum { PRESENT_REPEAT_DEFAULT = 1 };
 #else
 enum { PRESENT_REPEAT_DEFAULT = 0 };
