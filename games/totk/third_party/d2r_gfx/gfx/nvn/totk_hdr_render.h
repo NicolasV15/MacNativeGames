@@ -3,15 +3,23 @@ static pthread_mutex_t g_hdr_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct { uint64_t serial, frame; id<MTLTexture> texture; float ui_white,peak; } g_hdr_swap[8];
 static unsigned g_hdr_nswap;
 static __thread float t_hdr_present_white=1,t_hdr_present_peak=1;
+/* Active HDR state (NOT merely capability): false when the user is in default SDR Off with no PQ/FP16 frame,
+ * so SDR-only paths such as ProMotion present_again() remain enabled. */
 static int hdr_on(void) {
 #ifdef TOTK_HDR_MAC
-    return totk_hdr_available();
+#ifdef GAME_TOTK2
+    return (front_hdr_enabled && front_hdr_enabled()) ||
+           atomic_load_explicit(&g_hdr_pq_active, memory_order_relaxed) ||
+           atomic_load_explicit(&g_hdr_layer_fp16, memory_order_relaxed);
+#else
+    return totk_hdr_active() || atomic_load_explicit(&g_hdr_frame_enabled, memory_order_relaxed);
+#endif
 #else
     return 0;
 #endif
 }
 static void hdr_note_swap(const tex_t *t) {
-    if (!hdr_on() || !t) return;
+    if (!totk_hdr_available() || !t) return;
     pthread_mutex_lock(&g_hdr_mu);
     unsigned i=0;for (;i<g_hdr_nswap;i++) if(g_hdr_swap[i].serial==t->serial)break;
     if(i==g_hdr_nswap && i<8)g_hdr_swap[g_hdr_nswap++].serial=t->serial;
@@ -19,7 +27,7 @@ static void hdr_note_swap(const tex_t *t) {
 }
 static id<MTLTexture> hdr_swap_texture(uint64_t serial, uint64_t frame,float *white,float *peak) {
     id<MTLTexture> result=nil;
-    if(hdr_on()) { pthread_mutex_lock(&g_hdr_mu);
+    if(totk_hdr_available()) { pthread_mutex_lock(&g_hdr_mu);
         for(unsigned i=0;i<g_hdr_nswap;i++)if(g_hdr_swap[i].serial==serial && (frame==UINT64_MAX || g_hdr_swap[i].frame==frame)){
             result=g_hdr_swap[i].texture;if(white)*white=g_hdr_swap[i].ui_white;if(peak)*peak=g_hdr_swap[i].peak;
         }
@@ -53,7 +61,7 @@ static void hdr_prepare_draw(NvProg *pr) {
 /* Preserve the float canvas before the exact final copy writes to the 8-bit
  * sRGB swapchain. Never promote arbitrary guest textures or their CPU storage. */
 static void hdr_capture(NvProg *pr) {
-    if(!hdr_on() || !atomic_load(&g_hdr_frame_enabled) || !pr || !pr->sh[0] || !pr->sh[1] || R.rt.n!=1 || !R.rt.color[0])return;
+    if(!totk_hdr_available() || !atomic_load(&g_hdr_frame_enabled) || !pr || !pr->sh[0] || !pr->sh[1] || R.rt.n!=1 || !R.rt.color[0])return;
 #ifdef GAME_BOTW190   /* the canvas copy into the presented image (vertex e4b5b096, fragment ecb4242e: a plain nearest copy) */
     if(strncmp(pr->sh[1]->key,"ecb4242efaf4042be5db42db3b06b93d16e1087c47db79882dc534df9e646f73-",65) ||
        strncmp(pr->sh[0]->key,"e4b5b0967a3cd0b34a651ab97dd905f69265b56fc2adfbe154fcfb65b4287e76-",65))return;

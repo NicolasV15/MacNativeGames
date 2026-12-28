@@ -54,6 +54,7 @@ int mfx_frame_prepare(double frame_s) { (void)frame_s; return -1; }
 NSArray *mfx_frame_encode(id<MTL4CommandBuffer> cb, int slot, id<MTL4CounterHeap> heap, NSUInteger stamp) { (void)cb; (void)slot; (void)heap; (void)stamp; return nil; }
 void mfx_note_gpu(double ms) { (void)ms; }
 void mfx_frame_abort(void) {}
+void mfx_frame_discard(void) {}
 id<MTLTexture> mfx_output(int slot) { (void)slot; return nil; }
 void mfx_stats(char *out, size_t n) { snprintf(out, n, "not available on visionOS"); }
 void mfx_mv_log(void) {}
@@ -348,6 +349,9 @@ int mfx_frame_prepare(double frame_s) {
     return s;
 }
 void mfx_frame_abort(void) { g.enc_depth = nil; g.prev_ok = g.hist_ok = 0; g.skip_busy++; }
+/* Drop any pre-captured unconsumed frame inputs (scene/camera/depth) AND reset interpolation history.
+ * Used when skipping FI on PQ frames before mfx_frame_prepare() so stale pre-OETF state cannot leak into a later SDR frame. */
+void mfx_frame_discard(void) { g.scene_ok = g.cam_ok = 0; g.depth = nil; g.enc_depth = nil; g.prev_ok = g.hist_ok = 0; }
 NSArray *mfx_frame_encode(id<MTL4CommandBuffer> cb, int s, id<MTL4CounterHeap> heap, NSUInteger stamp) {
     id<MTLTexture> depth = g.enc_depth; g.enc_depth = nil; g.last_depth = depth; g.last_slot = s;
     [g.mv_args[s] setTexture:depth.gpuResourceID atIndex:0]; [g.mv_args[s] setTexture:g.mv.gpuResourceID atIndex:1]; [g.mv_args[s] setAddress:g.mv_par[s].gpuAddress atIndex:0];
