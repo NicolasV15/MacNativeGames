@@ -7,7 +7,7 @@ static __thread float t_hdr_present_white=1,t_hdr_present_peak=1;
  * so SDR-only paths such as ProMotion present_again() remain enabled. */
 static int hdr_on(void) {
 #ifdef TOTK_HDR_MAC
-#ifdef GAME_TOTK2
+#if defined(GAME_TOTK2) || defined(GAME_BOTW2)
     return (front_hdr_enabled && front_hdr_enabled()) ||
            atomic_load_explicit(&g_hdr_pq_active, memory_order_relaxed) ||
            atomic_load_explicit(&g_hdr_layer_fp16, memory_order_relaxed);

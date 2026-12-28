@@ -3517,7 +3517,7 @@ static _Atomic int g_hdr_pq_active;
 #if TARGET_OS_OSX
 static _Atomic int g_hdr_layer_fp16;
 #endif
-#if defined(TOTK_HDR_MAC) && defined(GAME_TOTK2)
+#if defined(TOTK_HDR_MAC) && (defined(GAME_TOTK2) || defined(GAME_BOTW2))
 static TotkColorTagTable g_color_tags;
 static pthread_mutex_t g_color_tag_mu = PTHREAD_MUTEX_INITIALIZER;
 #endif
@@ -3526,7 +3526,7 @@ static int g_hdr_draw_rgb_only;   /* the companion stands in for a format withou
 static TotkHDRUniform g_hdr_frame_uniform;
 static float g_hdr_frame_peak=1;
 static void color_tag_clear(uint64_t serial) {
-#if defined(TOTK_HDR_MAC) && defined(GAME_TOTK2)
+#if defined(TOTK_HDR_MAC) && (defined(GAME_TOTK2) || defined(GAME_BOTW2))
     if (!serial) return;
     uint64_t f = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
     pthread_mutex_lock(&g_color_tag_mu);
@@ -3537,7 +3537,7 @@ static void color_tag_clear(uint64_t serial) {
 #endif
 }
 static void color_tag_clear_color(uint64_t serial, unsigned mask, int is_base, int full_rect) {
-#if defined(TOTK_HDR_MAC) && defined(GAME_TOTK2)
+#if defined(TOTK_HDR_MAC) && (defined(GAME_TOTK2) || defined(GAME_BOTW2))
     if (!serial) return;
     uint64_t f = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
     pthread_mutex_lock(&g_color_tag_mu);
@@ -3548,7 +3548,7 @@ static void color_tag_clear_color(uint64_t serial, unsigned mask, int is_base, i
 #endif
 }
 static void color_tag_copy_t2t(const p_copy_t2t *c, unsigned sl, unsigned sz0, unsigned dl, unsigned dz0) {
-#if defined(TOTK_HDR_MAC) && defined(GAME_TOTK2)
+#if defined(TOTK_HDR_MAC) && (defined(GAME_TOTK2) || defined(GAME_BOTW2))
     if (!c || !c->dst || !c->dst->serial) return;
     int full_base = (dl == 0) && (dz0 + (unsigned)c->dr.zoffset == 0) &&
                     c->dr.xoffset == 0 && c->dr.yoffset == 0 &&
@@ -3563,7 +3563,7 @@ static void color_tag_copy_t2t(const p_copy_t2t *c, unsigned sl, unsigned sz0, u
 #endif
 }
 static int color_tag_lookup(uint64_t serial) {
-#if defined(TOTK_HDR_MAC) && defined(GAME_TOTK2)
+#if defined(TOTK_HDR_MAC) && (defined(GAME_TOTK2) || defined(GAME_BOTW2))
     if (!serial) return TOTK_COLOR_SRC_SDR;
     pthread_mutex_lock(&g_color_tag_mu);
     int tag = totk_color_tag_get(&g_color_tags, serial);
@@ -3574,7 +3574,7 @@ static int color_tag_lookup(uint64_t serial) {
 #endif
 }
 static void color_tag_refresh_pq_active(uint64_t cur_frame) {
-#if defined(TOTK_HDR_MAC) && defined(GAME_TOTK2)
+#if defined(TOTK_HDR_MAC) && (defined(GAME_TOTK2) || defined(GAME_BOTW2))
     pthread_mutex_lock(&g_color_tag_mu);
     int recent = totk_color_tag_pq_recent(&g_color_tags, cur_frame);
     pthread_mutex_unlock(&g_color_tag_mu);
@@ -3594,7 +3594,7 @@ void mtl_set_frame(uint64_t f) {
 #if defined(GAME_SPLR) && !TARGET_OS_IPHONE
     atomic_store(&g_splr_ink_ready, atomic_exchange(&g_splr_ink_draw, 0));
 #endif
-#ifdef GAME_TOTK2
+#if defined(GAME_TOTK2) || defined(GAME_BOTW2)
     /* Switch 2 uses native ST.2084 PQ output or present-time BT.2446 EDR, never Switch 1's RenoDX FP16 companions. */
     int hdr=0;
 #else
@@ -21046,7 +21046,7 @@ static void oot_bar_note_draw(NvProg *pr) {
     if (g_oot_bar_mode) g_oot_bar_writes |= oot_bar_shader_writes(pr);
 }
 static void color_tag_note_encoded_draw(NvProg *pr) {
-#if defined(TOTK_HDR_MAC) && defined(GAME_TOTK2)
+#if defined(TOTK_HDR_MAC) && (defined(GAME_TOTK2) || defined(GAME_BOTW2))
     if (!pr || !pr->sh[1] || R.rt.n <= 0 || !R.rt.color[0]) return;
     const tex_t *ct = R.rt.color[0];
     const view_t *cv = &R.rt.cview[0];
@@ -24005,7 +24005,7 @@ int mtl_link_hz(void) {
 }
 static _Atomic uint64_t g_present_stall_ns;   // 单测用：出图线程每次出图前额外停顿（模拟 drawable 迟迟不可用） | For unit tests: an extra pause before each present on the present thread (simulating a drawable that stays unavailable)
 static CAMetalLayer *g_present_layer_resident;
-#if defined(TOTK_HDR_MAC) && defined(GAME_TOTK2)
+#if defined(TOTK_HDR_MAC) && (defined(GAME_TOTK2) || defined(GAME_BOTW2))
 static float present_pq_game_white(void) {
     float p[TOTK_HDR_PARAMETER_COUNT];
     if (front_hdr_parameters) { front_hdr_parameters(p); return fmaxf(p[TOTK_HDR_GAME_WHITE], 0.25f); }
@@ -24081,7 +24081,7 @@ static void present_pipeline(MTLPixelFormat format, BOOL hdrSource) {
         if(hdrAvailable){
             pd.fragmentFunction=[lib newFunctionWithName:@"fshdr"];g_blit_hdr_pso=mtl_counted_render(g_dev, pd, &e);
             if(!g_blit_hdr_pso)MDIE("HDR presentation pipeline: %s",e.localizedDescription.UTF8String);
-#if defined(TOTK_HDR_MAC) && defined(GAME_TOTK2)
+#if defined(TOTK_HDR_MAC) && (defined(GAME_TOTK2) || defined(GAME_BOTW2))
             pd.fragmentFunction=[lib newFunctionWithName:@"fspq"];g_blit_pq_pso=mtl_counted_render(g_dev,pd,&e);
             if(!g_blit_pq_pso)MDIE("Switch 2 PQ presentation pipeline: %s",e.localizedDescription.UTF8String);
             pd.fragmentFunction=[lib newFunctionWithName:@"fsitm"];g_blit_itm_pso=mtl_counted_render(g_dev,pd,&e);
@@ -24286,7 +24286,7 @@ static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp]; es_reset();
     [en setViewport:vp];
-#if defined(TOTK_HDR_MAC) && defined(GAME_TOTK2)
+#if defined(TOTK_HDR_MAC) && (defined(GAME_TOTK2) || defined(GAME_BOTW2))
     if (pqSource && g_blit_pq_pso) [en setRenderPipelineState:g_blit_pq_pso];
     else if (itmSource && g_blit_itm_pso) [en setRenderPipelineState:g_blit_itm_pso];
     else if (sdrLinear && g_blit_sdr_linear_pso) [en setRenderPipelineState:g_blit_sdr_linear_pso];
@@ -24383,7 +24383,7 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
     [args setAddress:g_present_uv[uv_i].gpuAddress atIndex:0];
     [en setArgumentTable:args atStages:MTLRenderStageFragment];
     [en setViewport:vp];
-#if defined(TOTK_HDR_MAC) && defined(GAME_TOTK2)
+#if defined(TOTK_HDR_MAC) && (defined(GAME_TOTK2) || defined(GAME_BOTW2))
     if (pqSource && g_blit_pq_pso) [en setRenderPipelineState:g_blit_pq_pso];
     else if (itmSource && g_blit_itm_pso) [en setRenderPipelineState:g_blit_itm_pso];
     else if (sdrLinear && g_blit_sdr_linear_pso) [en setRenderPipelineState:g_blit_sdr_linear_pso];
@@ -24902,7 +24902,7 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
            Switching the layer to SDR and back for those frames made macOS composite the window again each time: the screen
            flashed while L or the D-pad was held (#2419). */
         const BOOL hdrLayer=totk_hdr_active() && !atomic_load(&g_hdr_shader_failed);
-#if defined(TOTK_HDR_MAC) && defined(GAME_TOTK2)
+#if defined(TOTK_HDR_MAC) && (defined(GAME_TOTK2) || defined(GAME_BOTW2))
         const BOOL ns2Edr=(present_edr_now() || frame_edr) && !atomic_load(&g_hdr_shader_failed);
         const MTLPixelFormat want=(ns2Edr || layer.pixelFormat==MTLPixelFormatRGBA16Float)?MTLPixelFormatRGBA16Float:MTLPixelFormatBGRA8Unorm;
         if(layer.pixelFormat!=want){mtl_finish_gpu();front_hdr_present_mode(ns2Edr);}

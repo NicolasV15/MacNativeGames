@@ -29,14 +29,14 @@ static inline int totk_hdr_requested(void) {
 #if defined(TOTK_HDR_MAC) && !defined(TOTK_HDR_FRONTEND)
 extern int front_hdr_supported(void) __attribute__((weak_import));
 extern int front_hdr_enabled(void) __attribute__((weak_import));
-#ifdef GAME_TOTK2
+#if defined(GAME_TOTK2) || defined(GAME_BOTW2)
 extern int front_hdr_native_enabled(void) __attribute__((weak_import));
 #endif
 #endif
 static inline int totk_hdr_available(void) {
 #if defined(TOTK_HDR_MAC)
 #ifdef TOTK_HDR_FRONTEND
-#if defined(TOTK_GAME_V143) || defined(GAME_TOTK2) || defined(GAME_BOTW190)
+#if defined(TOTK_GAME_V143) || defined(GAME_TOTK2) || defined(GAME_BOTW2) || defined(GAME_BOTW190)
     static _Atomic int cached=-1;int v=atomic_load(&cached);
     if(v<0){const char *e=getenv("TOTK_HDR_CONTROL");v=!(e && !strcmp(e,"0"));atomic_store(&cached,v);}return v;
 #else
@@ -52,7 +52,7 @@ static inline int totk_hdr_available(void) {
 #ifndef TOTK_HDR_FRONTEND
 static inline int totk_hdr_active(void) {
 #if defined(TOTK_HDR_MAC)
-#ifdef GAME_TOTK2
+#if defined(GAME_TOTK2) || defined(GAME_BOTW2)
     return totk_hdr_available() && front_hdr_native_enabled && front_hdr_native_enabled();
 #else
     return totk_hdr_available() && front_hdr_enabled && front_hdr_enabled();
@@ -111,6 +111,11 @@ static inline int totk_hdr_is_pq_shader_key(const char *key) {
 #ifdef GAME_TOTK2
     return totk_hdr_key_eq64(key, "28e0e425f369e5e6ae96ee6bfec5d32eafb462dcfdfcdd705e069bba0133c5e5") ||
            totk_hdr_key_eq64(key, "2a5318b2e6a1aee29ace4d49e0aa818e9e12696303d199f7252cdc04bab680e5");
+#elif defined(GAME_BOTW2)
+    /* BotW NS2: standard fullscreen PQ (a360b1dc) + VR lens-distortion PQ variants (1baae46b, e1a6d737). */
+    return totk_hdr_key_eq64(key, "a360b1dc79bd3a9eccc401f26075576073c7c4f88982676092968eb048dfca34") ||
+           totk_hdr_key_eq64(key, "1baae46b68bbc632539b38d01518bd13669f5dc23946844c9167d1f64d4b7c2c") ||
+           totk_hdr_key_eq64(key, "e1a6d73762b9897aa32987dceff63d4ce1a7e6ffc5fe61ab9dd96582836df9a9");
 #else
     (void)key; return 0;
 #endif
@@ -118,7 +123,12 @@ static inline int totk_hdr_is_pq_shader_key(const char *key) {
 /* Verified Switch 2 fullscreen SDR replacement/compose fragment shaders (allowed to clear same-frame PQ when drawn
  * with full-surface opaque state; arbitrary non-PQ draws never guess fullscreen coverage from vertex count). */
 static inline int totk_hdr_is_sdr_replace_shader_key(const char *key) {
+#ifdef GAME_BOTW2
+    /* BotW NS2 verified fullscreen SDR compose shader (8df2e4b9). */
+    return totk_hdr_key_eq64(key, "8df2e4b9effddb1f1a874a09914c37bac8e348df06315925efb3cecc1bddd15c");
+#else
     (void)key; return 0;
+#endif
 }
 enum { TOTK_COLOR_TAG_SLOTS = 32 };
 typedef struct { uint64_t serial, frame, used; int tag; } TotkColorTagEntry;

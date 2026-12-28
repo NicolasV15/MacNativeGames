@@ -437,7 +437,7 @@ static void settings_restore_start(void) {
  settingsRestoreTimer=[NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t){(void)t;settings_restore_ready();}];
  [NSRunLoop.mainRunLoop addTimer:settingsRestoreTimer forMode:NSRunLoopCommonModes];
 }
-#ifdef GAME_TOTK2
+#if defined(GAME_TOTK2) || defined(GAME_BOTW2)
 #define SETTINGS_HDR_ROWS 3   /* Switch 2 effects page HDR rows: HDR / EDR, game brightness, highlight boost */
 #else
 #define SETTINGS_HDR_ROWS 2   /* the effects page's HDR rows on 1.4.3 and BotW 1.9.0 when HDR is available (settings_hdr_rows; PR #1129) */
@@ -668,7 +668,7 @@ static TOTKSettingRow *settings_ssao_row(void) {
 }
 /* The effects page: the two distances (1.4.3), then a switch per effect (a greyed "not in this version" when the game's
    shaders are not the ones the switches know). */
-#if defined(TOTK_GAME_V143) || defined(GAME_TOTK2) || defined(GAME_BOTW190)
+#if defined(TOTK_GAME_V143) || defined(GAME_TOTK2) || defined(GAME_BOTW2) || defined(GAME_BOTW190)
 /* HDR / EDR (PR #1129, the RenoDX approach; Mac, TOTK 1.4.3 and Breath of the Wild 1.9.0): the switch and the game's brightness (its white in SDR-white
    units). hdr.txt holds on / off / auto (hdr_auto.h); each tone-mapping value its own hdr-<name>.txt (totk_hdr.h lists all thirteen; the
    others, peak (0: the display's headroom), UI white, exposure, ..., are set in their files; the page has no room). Off leaves every shader, pipeline and texture as without HDR (nvn_mtl.m keeps both compose shaders).
@@ -681,7 +681,7 @@ static TOTKSettingRow *settings_hdr_choice(int which,NSString *title,const int *
  return settings_row(title,choices,values,current,^(int v){front_hdr_parameter_save(which,v/1000.0f);});
 }
 static void settings_hdr_rows(NSMutableArray<TOTKSettingRow *> *rows){
-#ifdef GAME_TOTK2
+#if defined(GAME_TOTK2) || defined(GAME_BOTW2)
  /* BT.2446 asks the game for SDR and expands its 8-bit output at present. Game HDR reports HDR through VI and uses the
     game's own PQ output when it actually supplies one. */
  [rows addObject:settings_row(settings_text("HDR / EDR","HDR / EDR"),@[settings_on_off(0),settings_text("BT.2446（SDR 转 HDR）","BT.2446 (SDR to HDR)"),settings_text("游戏原生 HDR","Game's HDR")],@[@(HDR_CHOICE_OFF),@(HDR_CHOICE_AUTO),@(HDR_CHOICE_ON)],^int{return front_hdr_choice();},^(int v){
@@ -695,7 +695,7 @@ static void settings_hdr_rows(NSMutableArray<TOTKSettingRow *> *rows){
  static const int white[]={500,750,1000,1500,2000};
  [rows addObject:settings_hdr_choice(TOTK_HDR_GAME_WHITE,settings_text("HDR 游戏亮度","HDR game brightness"),white,5,^NSString *(int v){
   return [NSString stringWithFormat:@"%g×",v/1000.0];})];
-#ifdef GAME_TOTK2
+#if defined(GAME_TOTK2) || defined(GAME_BOTW2)
  static const int highlights[]={500,750,1000,1250,1500,2000,3000,4000};
  [rows addObject:settings_hdr_choice(TOTK_HDR_PQ_HIGHLIGHTS,settings_text("HDR 高光增强","HDR highlight boost"),highlights,8,^NSString *(int v){
   return [NSString stringWithFormat:@"%g×",v/1000.0];})];
@@ -788,8 +788,12 @@ static TOTKSettingRow *settings_botw_fov_row(void);      /* below: Breath of the
 #else
 static NSArray<TOTKSettingRow *> *settings_effect_rows(void) {   /* other versions: the page says so */
  NSString *none=settings_text("这个版本没有","Not in this version");
- return @[settings_botw_shadow_row(),settings_fixed(settings_text("景深","Depth of field"),none),settings_botw_fov_row(),settings_fixed(settings_text("FXAA 抗锯齿","FXAA anti-aliasing"),none),settings_fixed(settings_text("锐化","Sharpening"),none),settings_fixed(settings_text("模型细节距离（LOD）","Model detail distance (LOD)"),none),settings_fixed(settings_text("渲染距离","Render distance"),none),
-          settings_fixed(settings_text("效果开关","Effect switches"),none)];
+ NSMutableArray<TOTKSettingRow *> *rows=[NSMutableArray arrayWithObjects:settings_botw_shadow_row(),settings_fixed(settings_text("景深","Depth of field"),none),settings_botw_fov_row(),settings_fixed(settings_text("FXAA 抗锯齿","FXAA anti-aliasing"),none),settings_fixed(settings_text("锐化","Sharpening"),none),settings_fixed(settings_text("模型细节距离（LOD）","Model detail distance (LOD)"),none),settings_fixed(settings_text("渲染距离","Render distance"),none),
+          settings_fixed(settings_text("效果开关","Effect switches"),none),nil];
+#ifdef GAME_BOTW2
+ if(totk_hdr_available())settings_hdr_rows(rows);
+#endif
+ return rows;
 }
 #endif
 #endif

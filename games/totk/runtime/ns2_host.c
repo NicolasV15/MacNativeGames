@@ -22,17 +22,18 @@ int ns2_hdr_output_active(void) { return atomic_load(&ns2_hdr_output); }
 /* ---------- vi: HDR, VRR and extended swap intervals ----------
    The SDK checks the display against its own default display object and forwards the layer to vi2, whose layer the host
    never made (Bananza: a call through null from SetLayerNextHdrContentGamutMetadata). HDR status follows the Mac EDR
-   frontend for Tears of the Kingdom Switch 2 Edition, which has a native game HDR path; the other Switch 2 titles still
-   report SDR. HdrOutputFormat 0 is SDR and 1 is HDR; paper white is BT.2408's 203 nits. This answer is a capability hint
-   to the game only; per-frame transfer decoding is driven by verified PQ shader tags in the renderer. */
-#if defined(__APPLE__) && TARGET_OS_OSX && defined(GAME_TOTK2)
+   frontend for Tears of the Kingdom Switch 2 Edition and Breath of the Wild Switch 2 Edition, which have native game
+   HDR paths; the other Switch 2 titles still report SDR. HdrOutputFormat 0 is SDR and 1 is HDR; paper white is
+   BT.2408's 203 nits. This answer is a capability hint to the game only; per-frame transfer decoding is driven by
+   verified PQ shader tags in the renderer. */
+#if defined(__APPLE__) && TARGET_OS_OSX && (defined(GAME_TOTK2) || defined(GAME_BOTW2))
 extern int front_hdr_native_enabled(void) __attribute__((weak_import));
 extern float front_hdr_potential(void) __attribute__((weak_import));
 #endif
 static Result vi_hdr_status(uint8_t *on, uint32_t *fmt, uint16_t *peak, const void *disp) {
     (void)disp;
     int hdr = 0; uint16_t nits = 0;
-#if defined(__APPLE__) && TARGET_OS_OSX && defined(GAME_TOTK2)
+#if defined(__APPLE__) && TARGET_OS_OSX && (defined(GAME_TOTK2) || defined(GAME_BOTW2))
     /* BT.2446 deliberately leaves the game in SDR so the presenter can inverse-tone-map its 8-bit output. Only Game's
        HDR tells the game to use its own HDR route. Report stable display potential because the game may cache this. */
     float headroom = front_hdr_potential ? front_hdr_potential() : 1.0f;
