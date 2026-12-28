@@ -329,11 +329,17 @@ void oot_mfx_no_ui_scene(void);   /* as Breath of the Wild's botw_mfx_no_ui_scen
 #else
 #define BOTW_MFX_NO_UI_SCENE()
 #endif
+#ifdef GAME_BOTW2
+/* Breath of the Wild NS2 (Ampere / NVN2): gsys_context camera UBO is vertex uniform 0, 2336 bytes (matching BotW 1.9.0). */
+#define MFX_CAM_SLOT 0
+#define MFX_CAM_SIZE 2336
+#else
 #define MFX_CAM_SLOT 1
 #ifdef GAME_OOT
 #define MFX_CAM_SIZE 13568
 #else
 #define MFX_CAM_SIZE 2368
+#endif
 #endif
 #define BOTW_MFXUP_MASK_BAD (S.chmask.mask & 0xf) != 0xf
 #define BOTW_MFXUP_DOCK_KEY(fs)

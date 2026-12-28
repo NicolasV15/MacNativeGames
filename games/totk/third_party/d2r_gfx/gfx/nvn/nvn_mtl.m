@@ -7715,7 +7715,7 @@ int g_vr_camtake = 1;   // "flag vr_camtake 0" (diagnostic): VR takes no camera 
 static int g_camlog_taken;   // TOTK_MFX_CAMLOG with MetalFX off: this frame's G-buffer pass was found (reset at the present)
 static int camlog_on(void) { static int on = -1; if (on < 0) on = getenv("TOTK_MFX_CAMLOG") != NULL; return on; }
 int g_vr_framelog = -1; static char g_fl_passes[256]; static int g_fl_npass, g_fl_cam_pass = -1, g_fl_body, g_fl_body_any, g_fl_allpass, g_fl_t1; static float g_fl_cam_fov = -1;
-#if defined(GAME_BOTW190) && !TARGET_OS_IPHONE
+#if (defined(GAME_BOTW190) || defined(GAME_BOTW2)) && !TARGET_OS_IPHONE
 #define MOVING_MOTION 1   // the second camera and the moving objects for MetalFX's motion (totk_moving.h)
 static void mcam_pass(MTL4RenderPassDescriptor *pd); static void mcam_finish(void);   // totk_moving_cam.inc
 #endif

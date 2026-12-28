@@ -1,6 +1,6 @@
-"""Breath of the Wild 1.9.0 on the Mac: the motion of a Divine Beast's rooms (a second camera) and of what moves on its own,
-for frame interpolation and edge smoothing (totk_moving.h). The kernels run on the GPU on synthetic depth
-(tests/moving_probe.m), next to the ones every other game keeps."""
+"""Breath of the Wild 1.9.0 and Nintendo Switch 2 Edition on the Mac: the motion of a Divine Beast's rooms
+(a second camera) and of what moves on its own, for frame interpolation and edge smoothing (totk_moving.h).
+The kernels run on the GPU on synthetic depth (tests/moving_probe.m), next to the ones every other game keeps."""
 import ast
 import os
 from pathlib import Path
@@ -25,8 +25,8 @@ def mfx_source():
 
 
 class Scope(unittest.TestCase):
-    def test_only_botw_190_on_the_mac(self):
-        guard = '#if defined(GAME_BOTW190) && !TARGET_OS_IPHONE\n#define %s 1'
+    def test_only_botw_190_and_botw2_on_the_mac(self):
+        guard = '#if (defined(GAME_BOTW190) || defined(GAME_BOTW2)) && !TARGET_OS_IPHONE\n#define %s 1'
         for name, macro in (('nvn_mtl.m', 'MOVING_MOTION'), ('totk_mfx.m', 'MFX_MOVING'), ('totk_taa.m', 'TAA_MOVING')):
             self.assertIn(guard % macro, (GFX / name).read_text(), name)
 
@@ -100,14 +100,47 @@ class Probe(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertGreaterEqual(run.stdout.count(' ok '), 20, run.stdout)
 
-    def test_probe(self):
+    def test_probe_botw190(self):
         self._run_probe(['-DGAME_BOTW=1', '-DGAME_BOTW190=1'])
 
-    def test_obj_alloc_and_matching(self):
+    def test_probe_botw2(self):
+        self._run_probe(['-DGAME_BOTW2=1', '-DGAME_NS2=1'])
+
+    def test_obj_alloc_and_matching_botw190(self):
         self._run_obj_probe(['-DGAME_BOTW=1', '-DGAME_BOTW190=1'])
 
-    def test_mfx_slot_reservation(self):
+    def test_obj_alloc_and_matching_botw2(self):
+        self._run_obj_probe(['-DGAME_BOTW2=1', '-DGAME_NS2=1'])
+
+    def test_mfx_slot_reservation_botw190(self):
         self._run_slot_probe(['-DGAME_BOTW=1', '-DGAME_BOTW190=1'])
+
+    def test_mfx_slot_reservation_botw2(self):
+        self._run_slot_probe(['-DGAME_BOTW2=1', '-DGAME_NS2=1'])
+
+    def test_camera_ubo_macros(self):
+        compiler = shutil.which('clang')
+        if not compiler:
+            self.skipTest('clang is required')
+        cases = (
+            (['-DGAME_BOTW=1', '-DGAME_BOTW190=1'], 0, 2336),
+            (['-DGAME_BOTW2=1', '-DGAME_NS2=1'], 0, 2336),
+            (['-DGAME_TOTK2=1', '-DGAME_NS2=1'], 1, 2368),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            src = Path(directory) / 'check_cam.c'
+            src.write_text(
+                '#include "nvn_obj.h"\n'
+                '_Static_assert(MFX_CAM_SLOT == WANT_SLOT, "MFX_CAM_SLOT mismatch");\n'
+                '_Static_assert(MFX_CAM_SIZE == WANT_SIZE, "MFX_CAM_SIZE mismatch");\n'
+            )
+            for flags, slot, size in cases:
+                res = subprocess.run(
+                    [compiler, '-std=c11', '-fsyntax-only', '-Wall', '-Wextra', '-Werror',
+                     '-I' + str(GFX), '-I' + str(GFX / 'include'),
+                     *flags, f'-DWANT_SLOT={slot}', f'-DWANT_SIZE={size}', str(src)],
+                    capture_output=True, text=True, timeout=60)
+                self.assertEqual(res.returncode, 0, f'{flags}: {res.stdout}{res.stderr}')
 
     def test_metal_kernels_compile_offline(self):
         compiler = shutil.which('clang')
@@ -128,7 +161,7 @@ class Probe(unittest.TestCase):
                 '}\n'
             )
             build = subprocess.run(
-                [compiler, '-std=c11', '-Wall', '-Wextra', '-Werror', '-DGAME_BOTW=1', '-DGAME_BOTW190=1',
+                [compiler, '-std=c11', '-Wall', '-Wextra', '-Werror', '-DGAME_BOTW2=1', '-DGAME_NS2=1',
                  '-I' + str(GFX), str(dumper_c), '-o', str(dumper)],
                 capture_output=True, text=True, timeout=60)
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
