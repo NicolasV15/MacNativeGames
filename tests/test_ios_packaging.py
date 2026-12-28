@@ -464,6 +464,14 @@ class TotkNs2Ios(unittest.TestCase):
         tk2_patches = (TOOLS.parents[1] / 'runtime/tk2_patches.h').read_text()
         self.assertNotIn('#error "Tears of the Kingdom NS2 has no iOS build', tk2_patches)
         self.assertIn('if (!getenv("TOTK_EXPORT_IOS")) vr_headlook_install(m, &TK2_VR);', tk2_patches)
+        self.assertIn('prompt_cache_hook(m, &TK2_PROMPT_SITES, block + TK2_PROMPT, block + TK2_STEPS);', tk2_patches)
+        physics = tk2_patches[tk2_patches.index('static void patch_physics_steps'):]
+        physics = physics[:physics.index('\nstatic void tk2_patches')]
+        self.assertIn('#if !TARGET_OS_IPHONE', physics)
+        self.assertIn('if (!getenv("TOTK_EXPORT_IOS") && e && !strcmp(e, "0")) return;', physics)
+        tk2_canvas = (TOOLS.parents[1] / 'runtime/tk2_canvas.h').read_text()
+        self.assertIn('edition_canvas_request(rw, rh);', tk2_canvas)
+        self.assertNotIn('tk2_canvas_request', tk2_canvas)
         ro_host = (TOOLS.parents[1] / 'runtime/ro_host.c').read_text()
         self.assertNotIn('#error "ro_host.c is not built for iOS', ro_host)
         self.assertIn('ios_nro_embed', ro_host)

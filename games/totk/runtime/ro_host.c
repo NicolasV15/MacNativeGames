@@ -327,7 +327,7 @@ static uint32_t ro_load(void *module, const void *image, void *buffer, uint64_t 
     char got[65];
     digest_hex(x0, z0, got); if (strcmp(got, emb->x0)) runtime_fail("embedded NRO text SHA256 mismatch");
     digest_hex(w, zw, got); if (strcmp(got, emb->w)) runtime_fail("embedded NRO data SHA256 mismatch");
-    digest_hex(x1, z1, got); if (strcmp(got, emb->x1)) runtime_fail("embedded NRO patch area SHA256 mismatch");
+    digest_hex(x1 ? x1 : (const void *)"", z1, got); if (strcmp(got, emb->x1)) runtime_fail("embedded NRO patch area SHA256 mismatch");
     mach_vm_address_t addr = 0;
     if (mach_vm_allocate(mach_task_self(), &addr, m->map_size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) runtime_fail("reserve embedded NRO range");
     ro_remap_at(emb->tag, addr, x0, z0, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
