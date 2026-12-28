@@ -72,7 +72,7 @@ class HoldWiring(unittest.TestCase):
         mac = link.index('#if !TARGET_OS_IPHONE')
         skip = link.index('nvn_hold_skip(&g_hold, tts, ip->period, tick,')
         taken = link.index('g_pq_read = interp >= 0 ? ticket - 1 : ticket;')
-        merge = link.index('g_link_dropped += ticket - first;')
+        merge = link.index('pres_mark_dropped(first, ticket - first);')
         self.assertLess(mac, skip)
         self.assertLess(skip, taken, 'a held tick leaves the frame in the queue')
         self.assertLess(skip, merge, 'a held tick merges nothing away')
@@ -86,7 +86,21 @@ class HoldWiring(unittest.TestCase):
         self.assertIn('int link_paced = mtl_link_active() && !uncapped_now() && !mfx_own_clock();', acquire)
         self.assertIn('mtl_link_paced_ticks(link_paced ? present_ticks(o) : 0);', acquire)
         self.assertIn('if (link_paced) { if (mtl_link_wait_tick(', acquire, 'the same condition paces the frame')
-        self.assertIn('atomic_load(&g_link_paced_ticks)}', function_body(self.mtl, 'uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {'))
+        self.assertIn('unsigned paced; } pq_item;', self.mtl, 'pq_item carries the paced tick count')
+        present = function_body(self.mtl, 'uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {')
+        self.assertIn('*it = (pq_item){*t, period, atomic_load(&g_cur_frame), {0}, CACurrentMediaTime(), islot, 0, 0, ring, atomic_load(&g_link_paced_ticks)};', present)
+        link = function_body(self.mtl, '- (void)metalDisplayLink:(CAMetalDisplayLink *)link needsUpdate:(CAMetalDisplayLinkUpdate *)update {')
+        self.assertIn('ip->paced >= 2', link)
+        self.assertIn('!ip->paced', link)
+        self.assertIn('!it.paced', link)
+
+    def test_own_clock_at_60_is_promotion_only(self):
+        """30 a second stays on the refreshes (measured worse by our clock), as does every other game and display."""
+        self.assertIn('(r == 40 && g_paced_hz == 80 && pair_own_clock_on())', function_body(self.hle, 'static int mfx_own_clock(void) {'))
+        self.assertIn('(r == 60 && g_paced_hz == 120 && own_clock_on() && !nvn_even_rate_now() && mtl_display_holds_any())', function_body(self.hle, 'static int mfx_own_clock(void) {'))
+        self.assertIn('#ifdef GAME_OOT\nenum { OWN_CLOCK_DEFAULT = 1 };\n#else\nenum { OWN_CLOCK_DEFAULT = 0 };\n#endif', self.hle)
+        self.assertIn('nvn_policy_active(atomic_load(&g_own_clock), getenv("TOTK_OWN_CLOCK"), OWN_CLOCK_DEFAULT, getenv("TOTK_BENCH_FRAMES"))', function_body(self.hle, 'static int own_clock_on(void) {'))
+        self.assertIn('s.valid && s.holds80 && nvn_display_snap_physical_hz(s) == 120', function_body(self.mtl, 'int mtl_display_holds_any(void) {'))
 
     def test_switches(self):
         self.assertIn('getenv("DM_PRESENT_HOLD")', self.mtl)
