@@ -41,6 +41,37 @@ int main(void) {
     /* Lower cap (e.g. TOTK_UNCAPPED_HZ=80): never exceeds cap */
     nvn_even_rate capped; memset(&capped, 0, sizeof capped);
     bad += nvn_even_step(&capped, 80, now, 0, 5.0) != 80;
+    /* Regression (#2): caps below 40 (e.g. 30..39 fps) must exit/disable even_rate (return 0), never bump UP to 40 */
+    static const int low_caps[] = {0, 24, 30, 35, 39};
+    for (unsigned i = 0; i < sizeof low_caps / sizeof *low_caps; i++) {
+        bad += nvn_even_top(low_caps[i]) != -1;
+        nvn_even_rate lo; memset(&lo, 0, sizeof lo);
+        bad += nvn_even_step(&lo, low_caps[i], now, 0, 10.0) != 0;
+        /* Transitioning from active 60/40 down to a <40 cap must also disable cleanly */
+        bad += nvn_even_step(&lo, 60, now, 0, 10.0) != 60;
+        bad += nvn_even_step(&lo, low_caps[i], now + 16666667ull, 0, 10.0) != 0;
+    }
+    /* Regression (#3): display ceiling lock-in (TOTK_UNCAPPED_HZ=display).
+       Physical display max stays 120 Hz even while dynamic link_hz drops to 80 and 48 Hz; stepping down under load
+       and then clearing load must step cleanly back up to 120 instead of getting locked at 48/80. */
+    nvn_even_rate ceil_s; memset(&ceil_s, 0, sizeof ceil_s);
+    const int phys_hz = 120;
+    uint64_t t = 1, sl = 1; int cr = 120, saw_48 = 0, saw_80_link = 0, saw_48_link = 0;
+    for (int phase = 0; phase < 2; phase++) {
+        double w_ms = phase == 0 ? 19.0 : 5.0;   /* heavy (48 fps) then light (120 fps) */
+        uint64_t pend = t + (phase == 0 ? 5000000000ull : 40000000000ull);
+        while (t < pend) {
+            uint64_t per = 1000000000ull / (uint64_t)cr, dn = t + (uint64_t)(w_ms * 1e6), nx = sl + per;
+            uint64_t l = dn > nx ? dn - nx : 0; t = dn > nx ? dn : nx; sl = t;
+            int link_hz = nvn_even_link_hz(cr);
+            if (link_hz == 80) saw_80_link = 1;
+            if (link_hz == 48) saw_48_link = 1;
+            /* Physical display ceiling (not dynamic link_hz) feeds cap */
+            cr = nvn_even_step(&ceil_s, phys_hz, t, l, w_ms);
+            if (cr == 48) saw_48 = 1;
+        }
+    }
+    bad += !saw_48 || !saw_48_link || !saw_80_link || cr != 120;
     printf("],\"speed_ratio\":%.5f,\"bad\":%d}\n", game_time / total_wall_s, bad);
     return bad != 0;
 }

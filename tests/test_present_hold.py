@@ -102,14 +102,70 @@ class HoldWiring(unittest.TestCase):
 
     def test_own_clock_at_60_is_promotion_only(self):
         """30 a second stays on the refreshes (measured worse by our clock); enabled by default for OOT and TOTK NS2 on ProMotion only."""
-        self.assertIn('(r == 60 && g_paced_hz == 120 && own_clock_on() && !nvn_even_rate_now() && mtl_display_holds_any())', function_body(self.hle, 'static int mfx_own_clock(void) {'))
+        self.assertIn('(r == 60 && g_paced_hz == 120 && own_clock_on() && !nvn_even_rate_now() && !mtl_vr_active() && mtl_display_holds_any())', function_body(self.hle, 'static int mfx_own_clock(void) {'))
         self.assertIn('#if defined(GAME_OOT) || defined(GAME_TOTK2)\nenum { OWN_CLOCK_DEFAULT = 1 };\n#else\nenum { OWN_CLOCK_DEFAULT = 0 };\n#endif', self.hle)
-        self.assertIn('front_display_holds_80() && mtl_display_hz() == 120', function_body(self.mtl, 'int mtl_display_holds_any(void) {'))
-        front = (ROOT / 'games/totk/runtime/frontend.m').read_text()
-        self.assertIn('int front_display_holds_80(void){return atomic_load(&windowDisplayHolds80);}', front)
-        self.assertIn('int front_display_variable(void){return atomic_load(&windowDisplayVariable);}', front)
-        self.assertIn('atomic_store(&windowDisplayHolds80,screen_holds_80(scr));', function_body(front, 'static void note_window_screen(void){'))
-        self.assertIn('atomic_store(&windowDisplayVariable,scr&&scr.maximumRefreshInterval>scr.minimumRefreshInterval+1e-5);', function_body(front, 'static void note_window_screen(void){'))
+        self.assertIn('OWN_CLOCK_DEFAULT && !getenv("TOTK_BENCH_FRAMES")', function_body(self.hle, 'static int own_clock_on(void) {'))
+        holds_any = function_body(self.mtl, 'int mtl_display_holds_any(void) {')
+        self.assertIn('uint32_t caps = front_display_caps();', holds_any, 'readers consume packed atomic display caps')
+        self.assertIn('front_display_holds_80() && mtl_display_hz() == 120', holds_any)
+        for game in ('totk', 'oot'):
+            with self.subTest(frontend=game):
+                front = (ROOT / f'games/{game}/runtime/frontend.m').read_text()
+                self.assertIn('static _Atomic uint32_t windowDisplayCaps;', front)
+                self.assertIn('uint32_t front_display_caps(void){return atomic_load_explicit(&windowDisplayCaps,memory_order_acquire);}', front)
+                self.assertIn('int front_display_hz(void){return (int)(front_display_caps()&FRONT_DISP_HZ_MASK);}', front)
+                self.assertIn('int front_display_holds_80(void){return (front_display_caps()&FRONT_DISP_HOLDS_80)!=0;}', front)
+                self.assertIn('int front_display_variable(void){return (front_display_caps()&FRONT_DISP_VARIABLE)!=0;}', front)
+                note = function_body(front, 'static void note_window_screen(void){')
+                self.assertIn('if(screen_holds_80(scr))caps|=FRONT_DISP_HOLDS_80;', note)
+                self.assertIn('if(scr&&scr.maximumRefreshInterval>scr.minimumRefreshInterval+1e-5)caps|=FRONT_DISP_VARIABLE;', note)
+                self.assertIn('atomic_exchange_explicit(&windowDisplayCaps,caps,memory_order_acq_rel);', note)
+
+    @unittest.skipUnless(shutil.which('xcrun'), 'needs the Xcode command line tools')
+    def test_cross_screen_atomic_caps_no_tearing(self):
+        """Regression (#4): flipping between ProMotion 120 Hz and fixed 60 Hz via one _Atomic uint32_t never exposes torn state."""
+        probe_src = r'''
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+enum { FRONT_DISP_HZ_MASK = 0xffffu, FRONT_DISP_HOLDS_80 = 1u << 16, FRONT_DISP_VARIABLE = 1u << 17 };
+static _Atomic uint32_t g_caps;
+static _Atomic int g_done;
+static void *writer(void *arg) {
+    (void)arg;
+    const uint32_t promo = 120u | FRONT_DISP_HOLDS_80 | FRONT_DISP_VARIABLE;
+    const uint32_t fixed60 = 60u;
+    for (int i = 0; i < 200000; i++)
+        atomic_exchange_explicit(&g_caps, (i & 1) ? promo : fixed60, memory_order_acq_rel);
+    atomic_store_explicit(&g_done, 1, memory_order_release);
+    return NULL;
+}
+int main(void) {
+    atomic_store_explicit(&g_caps, 60u, memory_order_release);
+    pthread_t th;
+    if (pthread_create(&th, NULL, writer, NULL)) return 2;
+    uint64_t torn = 0, reads = 0;
+    while (!atomic_load_explicit(&g_done, memory_order_acquire)) {
+        uint32_t c = atomic_load_explicit(&g_caps, memory_order_acquire);
+        int hz = (int)(c & FRONT_DISP_HZ_MASK);
+        int h80 = (c & FRONT_DISP_HOLDS_80) != 0;
+        int var = (c & FRONT_DISP_VARIABLE) != 0;
+        if (!((hz == 120 && h80 == 1 && var == 1) || (hz == 60 && h80 == 0 && var == 0))) torn++;
+        reads++;
+    }
+    pthread_join(th, NULL);
+    printf("reads=%llu torn=%llu\n", (unsigned long long)reads, (unsigned long long)torn);
+    return torn != 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            src, exe = Path(tmp) / 'caps.c', Path(tmp) / 'caps'
+            src.write_text(probe_src)
+            subprocess.run(['xcrun', 'clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-pthread', str(src), '-o', str(exe)], check=True)
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=20)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn('torn=0', run.stdout)
 
     def test_switches(self):
         self.assertIn('getenv("DM_PRESENT_HOLD")', self.mtl)

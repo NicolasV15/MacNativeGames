@@ -260,13 +260,15 @@ void *front_metal_layer(void){return (__bridge void *)metalLayer;}
    frame (19 FPS; 2026-10-20, PR #257). The display link follows it too (it drives the guest's vsync events). Set on the
    main thread at start, when the window changes screen and when a screen's parameters change (a new rate on the same
    display); the present path reads the rate every frame without asking CoreGraphics. */
+/* Packed screen state (one atomic publish in note_window_screen, so readers never observe torn cross-screen state):
+   bits 0..15: refresh rate in Hz; bit 16: holds 80 Hz (12.5 ms, ProMotion); bit 17: variable refresh (ProMotion / VRR). */
+enum { FRONT_DISP_HZ_MASK = 0xffffu, FRONT_DISP_HOLDS_80 = 1u << 16, FRONT_DISP_VARIABLE = 1u << 17 };
 static _Atomic uint32_t windowDisplay;
-static _Atomic int windowDisplayHz;
-int front_display_hz(void){return atomic_load(&windowDisplayHz);}
-static _Atomic int windowDisplayHolds80;   /* the window's display (ProMotion) can show a picture for 12.5 ms (nvn_mtl.m mtl_link_hz, mtl_display_holds_any) */
-int front_display_holds_80(void){return atomic_load(&windowDisplayHolds80);}
-static _Atomic int windowDisplayVariable;   /* the window's display can vary its refresh: ProMotion, or Adaptive-Sync on another one */
-int front_display_variable(void){return atomic_load(&windowDisplayVariable);}
+static _Atomic uint32_t windowDisplayCaps;
+uint32_t front_display_caps(void){return atomic_load_explicit(&windowDisplayCaps,memory_order_acquire);}
+int front_display_hz(void){return (int)(front_display_caps()&FRONT_DISP_HZ_MASK);}
+int front_display_holds_80(void){return (front_display_caps()&FRONT_DISP_HOLDS_80)!=0;}
+int front_display_variable(void){return (front_display_caps()&FRONT_DISP_VARIABLE)!=0;}
 static int screen_holds_80(NSScreen *s){
  double lo=s.minimumRefreshInterval,hi=s.maximumRefreshInterval,step=s.displayUpdateGranularity;
  if(!s||step<=0||hi<=lo||0.0125<lo-1e-5||0.0125>hi+1e-5)return 0;
@@ -276,9 +278,12 @@ static void note_window_screen(void){
  NSScreen *scr=window.screen;
  NSNumber *n=scr.deviceDescription[@"NSScreenNumber"];uint32_t d=n?n.unsignedIntValue:CGMainDisplayID();
  CGDisplayModeRef m=CGDisplayCopyDisplayMode(d);int hz=m?(int)(CGDisplayModeGetRefreshRate(m)+0.5):0;if(m)CGDisplayModeRelease(m);
- atomic_store(&windowDisplayHolds80,screen_holds_80(scr));
- atomic_store(&windowDisplayVariable,scr&&scr.maximumRefreshInterval>scr.minimumRefreshInterval+1e-5);
- uint32_t was=atomic_exchange(&windowDisplay,d);int wasHz=atomic_exchange(&windowDisplayHz,hz);
+ uint32_t caps=(uint32_t)(hz>0&&hz<=0xffff?hz:0);
+ if(screen_holds_80(scr))caps|=FRONT_DISP_HOLDS_80;
+ if(scr&&scr.maximumRefreshInterval>scr.minimumRefreshInterval+1e-5)caps|=FRONT_DISP_VARIABLE;
+ uint32_t was=atomic_exchange(&windowDisplay,d);
+ uint32_t wasCaps=atomic_exchange_explicit(&windowDisplayCaps,caps,memory_order_acq_rel);
+ int wasHz=(int)(wasCaps&FRONT_DISP_HZ_MASK);
  int fresh=vsync_link_retry(&displayLink,vsync_callback);
  if(was==d&&wasHz==hz&&!fresh)return;
  if(displayLink&&(was!=d||fresh))CVDisplayLinkSetCurrentCGDisplay(displayLink,d);

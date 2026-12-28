@@ -3239,17 +3239,18 @@ enum { EVEN_RATE_DEFAULT = 1 };
 #else
 enum { EVEN_RATE_DEFAULT = 0 };
 #endif
-static _Atomic int g_even_on = -1, g_even_now;   // the setting; the rate held now, 0: not in use
+static _Atomic int g_even_on = -1, g_even_now, g_even_reset_req;   // the setting; the rate held now (0: not in use); reset request
 static nvn_even_rate g_even;                      // the present thread's
 static int even_on(void) {
     int v = atomic_load(&g_even_on);
     if (v < 0) { const char *e = getenv("TOTK_EVEN_RATE"); v = e && *e ? strcmp(e, "0") != 0 : (EVEN_RATE_DEFAULT && !getenv("TOTK_BENCH_FRAMES")); atomic_store(&g_even_on, v); }
     return v;
 }
-void nvn_even_set(int on) { atomic_store(&g_even_on, on != 0); LOG("[flag] even_rate = %d", on != 0); }
+void nvn_even_set(int on) { atomic_store(&g_even_on, on != 0); if (!on) { atomic_store(&g_even_now, 0); atomic_store(&g_even_reset_req, 1); } LOG("[flag] even_rate = %d", on != 0); }
+void nvn_even_reset(void) { atomic_store(&g_even_now, 0); atomic_store(&g_even_reset_req, 1); }
 int nvn_even_rate_now(void) { return atomic_load(&g_even_now); }
 int nvn_even_link_rate(void) { int r = atomic_load(&g_even_now); return r ? nvn_even_link_hz(r) : 0; }
-int mtl_display_holds_any(void); uint64_t mtl_link_late_take(void);   // nvn_mtl.m
+int mtl_display_holds_any(void); int mtl_vr_active(void); uint64_t mtl_link_late_take(void);   // nvn_mtl.m
 void nvn_fps_lock_set(int fps) {
     if (!totk_fps_limit_valid(fps)) return;
     if (atomic_exchange(&g_fps_lock, fps) != fps) { if (fps) LOG("[nvn] 锁帧：%d 帧", fps); else LOG("[nvn] 锁帧：关"); }
@@ -3300,11 +3301,11 @@ enum { OWN_CLOCK_DEFAULT = 0 };
 static _Atomic int g_own_clock = -1;
 static int own_clock_on(void) {
     int v = atomic_load(&g_own_clock);
-    if (v < 0) { const char *e = getenv("TOTK_OWN_CLOCK"); v = e && *e ? strcmp(e, "0") != 0 : OWN_CLOCK_DEFAULT; atomic_store(&g_own_clock, v); }
+    if (v < 0) { const char *e = getenv("TOTK_OWN_CLOCK"); v = e && *e ? strcmp(e, "0") != 0 : (OWN_CLOCK_DEFAULT && !getenv("TOTK_BENCH_FRAMES")); atomic_store(&g_own_clock, v); }
     return v;
 }
 void nvn_own_clock_set(int on) { atomic_store(&g_own_clock, on != 0); LOG("[flag] own_clock = %d", on != 0); }
-static int mfx_own_clock(void) { int r = game_hold_fps(); return r && (g_paced_hz <= 0 || g_paced_hz % r || (r == 40 && g_paced_hz == 80) || (r == 60 && g_paced_hz == 120 && own_clock_on() && !nvn_even_rate_now() && mtl_display_holds_any())); }
+static int mfx_own_clock(void) { int r = game_hold_fps(); return r && (g_paced_hz <= 0 || g_paced_hz % r || (r == 40 && g_paced_hz == 80) || (r == 60 && g_paced_hz == 120 && own_clock_on() && !nvn_even_rate_now() && !mtl_vr_active() && mtl_display_holds_any())); }
 /* Opt-in until live scene/clock validation (Breath of the Wild: on by default, UNCAPPED_INTERVAL_FROM_ENV in nvn_obj.h).
    Only applies to the existing Mac real-time uncapped path; original timing, MetalFX and deterministic tests
    retain the guest interval. GPU/texture lifetime waits are unchanged. */
@@ -3691,7 +3692,7 @@ static int g_display_mode;
 #else
 static int g_hz = -1, g_display_mode;
 #endif
-static int g_cfg_scr = -1;   // the display rate present_cfg chose for (-1: set by nvn_present_config, kept)
+static int g_cfg_scr = -1, g_cfg_phys = -1;   // the link and physical display rates present_cfg chose for (-1: set by nvn_present_config, kept)
 /* TOTK_UNCAPPED (Mac and iPhone, default on; =0 off): like vsync off in other games. The game no longer waits for the display: it is
    paced by our own clock at UNCAPPED_HZ, and the display link shows the newest finished frame at every refresh (older ones
    are merged away, as when the game runs ahead). The Mac's ceiling is 165 by default (user 2026-10-22: 240 back to 120;
@@ -3718,14 +3719,15 @@ static int uncapped_cap(int scr) {
 #endif
     return v < 30 ? 30 : v > UNCAPPED_HZ ? UNCAPPED_HZ : v;
 }
-void nvn_present_config(int hz, int display_mode) { g_hz = g_paced_hz = hz; g_display_mode = display_mode; g_cfg_scr = -1; }
+void nvn_present_config(int hz, int display_mode) { g_hz = g_paced_hz = hz; g_display_mode = display_mode; g_cfg_scr = g_cfg_phys = -1; }
 static void present_cfg(const win_t *o) {
-    /* again when the window moved to a display with another refresh rate (mtl_display_hz follows the window) */
-    if (g_hz >= 0 && (g_cfg_scr < 0 || mtl_link_hz() == g_cfg_scr)) return;
+    /* again when the window moved to a display with another refresh rate (mtl_display_hz follows the window) or the link rate changed */
+    if (g_hz >= 0 && (g_cfg_scr < 0 || (mtl_link_hz() == g_cfg_scr && mtl_display_hz() == g_cfg_phys))) return;
     if (g_hz >= 0) LOG("[nvn] 显示器刷新率变了（%d -> %d Hz）：重新设出图节拍 | the window's display changed refresh rate: pacing set again", g_cfg_scr, mtl_link_hz());
     // 有窗口仍缺省 display 间隔模式；无窗口缺省 game 模式。环境变量可覆盖固定 60 Hz。
     // With a window the default is still display interval mode; without a window the default is game mode. Environment variables can override the fixed 60 Hz.
-    int scr = mtl_link_hz(); g_cfg_scr = scr;
+    int scr = mtl_link_hz(), phys = mtl_display_hz(); g_cfg_scr = scr; g_cfg_phys = phys;
+    int max_scr = phys > 0 ? phys : scr;   // physical display ceiling: never lowered by dynamic even_rate link drops (80/48 Hz)
     const char *e = getenv("DM_PRESENT_HZ"), *rt = getenv("TOTK_REALTIME");
     int realtime = !(rt && !strcmp(rt, "0"));
     g_hz = g_paced_hz = e ? atoi(e) : (realtime && scr > 0 ? scr : 60);
@@ -3735,7 +3737,7 @@ static void present_cfg(const win_t *o) {
     if (!g_uncapped && g_hz > 60) g_hz = 60;
     if (scr > 0 && g_hz == 60) g_paced_hz = scr;
 #endif
-    if (g_uncapped) { g_hz = uncapped_cap(scr); LOG("[nvn] 不限帧率（TOTK_UNCAPPED，默认开；=0 关）：不等显示器刷新，自己的时钟上限 %d 帧（TOTK_UNCAPPED_HZ）；显示器 %d Hz 每次刷新显示最新一帧%s", g_hz, scr,
+    if (g_uncapped) { g_hz = uncapped_cap(max_scr); LOG("[nvn] 不限帧率（TOTK_UNCAPPED，默认开；=0 关）：不等显示器刷新，自己的时钟上限 %d 帧（TOTK_UNCAPPED_HZ）；显示器 %d Hz 每次刷新显示最新一帧%s", g_hz, max_scr,
                                        mfx_enabled() ? "（补帧开着时暂停：每两次刷新一帧）" : "（补帧打开时暂停，2 键）"); }
     if (!g_hz) LOG("[nvn] 【警告】DM_PRESENT_HZ=0：不限帧率，帧节奏非真机，界面逻辑可能偏离（仅供性能剖析，不能用于判据 / 对拍）");
     // 剪口（有意偏离原版行为）：DM_PRESENT_INTERVAL=display 时不按游戏设的出图间隔，每个节拍出一帧，
@@ -4126,14 +4128,19 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     uint64_t period = present_period(o), now = dm_detclock_enabled() ? guest_ns() : now_ns();
     if (totk_sr_on()) sr_frame(o);
     nvn_pacer pc = {o->pace};
-    if (even_on() && g_uncapped && period && mtl_link_active() && !atomic_load(&g_fps_lock) && mfx_enabled() == MFX_OFF && !runtime_cutscene_fps() && !runtime_game_fps_limit() && !dm_detclock_enabled() && mtl_display_holds_any()) {
+    if (even_on() && g_uncapped && period && mtl_link_active() && !atomic_load(&g_fps_lock) && mfx_enabled() == MFX_OFF && !runtime_cutscene_fps() && !runtime_game_fps_limit() && !dm_detclock_enabled() && !mtl_vr_active() && mtl_display_holds_any()) {
         const uint64_t late = o->follow ? mtl_link_late_take() : pc.target && now > pc.target + period ? now - pc.target - period : 0;
-        const int was = nvn_even_rate_now(); if (!was) g_even.cap = 0;   // starts at the top again after a lock, a menu setting or a cutscene
-        const int cap = g_hz > 0 && g_hz < 120 ? g_hz : 120;
-        const int r = nvn_even_step(&g_even, cap, now, was ? late : 0, g_hn ? g_hr[(g_hn - 1) % HRN] : 0);
-        if (r != was) { atomic_store(&g_even_now, r); LOG("[even] %d -> %d fps at frame %llu%s", was, r, (unsigned long long)g_frame, g_even.trial ? " (trial)" : ""); }
+        const int reset = atomic_exchange(&g_even_reset_req, 0);
+        const int was = nvn_even_rate_now(); if (!was || reset) g_even.cap = 0;   // starts at the top again after a lock, a menu setting, an MFX switch or a cutscene
+        const int disp_hz = mtl_display_hz(), max_hz = disp_hz > 0 && disp_hz < 120 ? disp_hz : 120;
+        const int cap = g_hz > 0 && g_hz < max_hz ? g_hz : max_hz;
+        const int r = cap >= NVN_EVEN_MIN ? nvn_even_step(&g_even, cap, now, was && !reset ? late : 0, g_hn ? g_hr[(g_hn - 1) % HRN] : 0) : (g_even.cap = 0, 0);
+        if (r != was) { atomic_store(&g_even_now, r); LOG("[even] %d -> %d fps at frame %llu%s", was, r, (unsigned long long)g_frame, r && g_even.trial ? " (trial)" : ""); }
         trow(g_frame, "@even_fps", r); trow(g_frame, "@even_late_ms", late / 1e6);
-    } else atomic_store(&g_even_now, 0);
+    } else {
+        atomic_store(&g_even_now, 0); g_even.cap = 0;
+        if (atomic_exchange(&g_even_reset_req, 0)) (void)mtl_link_late_take();
+    }
     uint64_t slot = now;   // a frame the display link paced is shown from its present on, and the beat follows it (nvn_pace_follow)
     if (o->follow) nvn_pace_follow(&pc, now); else slot += nvn_pace(&pc, now, period);
     o->pace = pc.target;

@@ -26,12 +26,29 @@ class PresentRepeat(unittest.TestCase):
     def test_wiring(self):
         mtl = (NVN / 'nvn_mtl.m').read_text()
         fits = mtl[mtl.index('static int repeat_fits(double period) {'):mtl.index('static void present_again(')]
-        self.assertIn('mfx_enabled() || hdr_on() || nogpu() || !g_blit_pso', fits)
-        self.assertIn('nvn_repeat_ticks(mtl_link_hz(), front_display_variable(), period)', fits)
-        self.assertIn('!(i == g_pring_last && present_repeat_on())', mtl, 'the picture shown again is never written meanwhile')
+        self.assertIn('mfx_enabled() || hdr_on() || nogpu() || !g_blit_pso || vr_enabled()', fits)
+        self.assertIn('front_display_caps()', fits, 'variable flag and display Hz come from one atomic snapshot')
+        self.assertIn('nvn_repeat_ticks(hz, variable, period)', fits)
+        self.assertIn('!(i == g_repeat_slot.ring && present_repeat_on())', mtl, 'the picture shown again is never written meanwhile')
+        self.assertIn('nvn_repeat_slot_reclaim(&g_repeat_slot, ring, g_pring_tk);', mtl, 'reclaiming a ring slot clears any stale repeat reference')
+        # Regression (#1): publish only after submit succeeds, verify ticket under lock before repeating
+        again = mtl[mtl.index('static void present_again('):mtl.index('@implementation NvMetalDisplayLinkDelegate')]
+        self.assertGreaterEqual(again.count('nvn_repeat_slot_valid(&g_repeat_slot, g_pring_tk)'), 2,
+                                'ticket must be verified before repeating and re-verified after waiting for allocator')
+        link = mtl[mtl.index('- (void)metalDisplayLink:(CAMetalDisplayLink *)link needsUpdate:'):mtl.index('@end\n\nstatic CAMetalDisplayLink *g_link;')]
+        self.assertLess(link.index('nvn_repeat_slot_clear(&g_repeat_slot);'), link.index('present_now('))
+        self.assertLess(link.index('present_now('), link.index('nvn_repeat_slot_publish(&g_repeat_slot, ring, ticket, g_pring_tk, it.period, it.crop);'))
+        # Regression (#5): benchmark, VR, present_repeat off, and MetalFX mode switch guards
+        self.assertIn('PRESENT_REPEAT_DEFAULT && !getenv("TOTK_BENCH_FRAMES")', mtl)
         self.assertIn('#if defined(GAME_OOT) || defined(GAME_TOTK2)\nenum { PRESENT_REPEAT_DEFAULT = 1 };\n#else\nenum { PRESENT_REPEAT_DEFAULT = 0 };\n#endif', mtl)
+        flags = mtl[mtl.index('void dm_gfx_set_flag(const char *name, int v) {'):mtl.index('if (!strcmp(name, "link_pause"))')]
+        self.assertIn('if (!strcmp(name, "mfx_interp")) { mfx_set(v); pthread_mutex_lock(&g_pq_mu); repeat_clear_locked(); pthread_mutex_unlock(&g_pq_mu); nvn_even_reset(); return; }', flags)
+        self.assertIn('if (!strcmp(name, "present_repeat")) { atomic_store(&g_present_repeat, v != 0); if (!v) { pthread_mutex_lock(&g_pq_mu); repeat_clear_locked(); pthread_mutex_unlock(&g_pq_mu); } return; }', flags)
+        present = mtl[mtl.index('uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {'):mtl.index('void mtl_present_wait(')]
+        self.assertIn('if (mfx_latch()) {\n        pthread_mutex_lock(&g_pq_mu); repeat_clear_locked(); pthread_mutex_unlock(&g_pq_mu);\n        nvn_even_reset();', present)
         link_hz = mtl[mtl.index('int mtl_link_hz(void) {'):mtl.index('static _Atomic uint64_t g_present_stall_ns;')]
-        self.assertIn('#if defined(GAME_OOT) || defined(GAME_TOTK2)\n    return nvn_pair_link_hz(hz, mfx_enabled() == MFX_40 ? 40 : 0, front_display_holds_80());',
+        self.assertIn('if (vr_enabled()) return hz;', link_hz, 'VR active sessions bypass ProMotion dynamic link rate overrides')
+        self.assertIn('#if defined(GAME_OOT) || defined(GAME_TOTK2)\n    return nvn_pair_link_hz(hz, mfx_enabled() == MFX_40 ? 40 : 0, holds80);',
                       link_hz, 'Switch 1 totk/botw 40+40 link rate stays untouched')
 
     @unittest.skipUnless(shutil.which('xcrun'), 'needs the Xcode command line tools')

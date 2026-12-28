@@ -12,6 +12,24 @@ static inline int nvn_repeat_ticks(int hz, int variable, double period) {
     if (!variable || hz < 120 || hz % 60) return 0;
     return nvn_link_hold_ticks(period, 1.0 / hz) == hz / 60 ? hz / 60 : 0;
 }
+/* Ring-slot repeat ownership (under g_pq_mu in nvn_mtl.m): reclaiming a slot clears any stale repeat reference,
+   publishing happens only after a real present succeeds with the slot's ticket still matching, and repeating verifies
+   that the slot still holds the published ticket. Pure C so tests/present_repeat_probe.c tests toggle/reclaim races. */
+typedef struct { int ring; uint64_t ticket; int run; double period; int crop[4]; } nvn_repeat_slot;
+static inline void nvn_repeat_slot_clear(nvn_repeat_slot *s) { s->ring = -1; s->ticket = 0; s->run = 0; }
+static inline void nvn_repeat_slot_reclaim(nvn_repeat_slot *s, int ring, uint64_t *pring_tk) {
+    pring_tk[ring] = UINT64_MAX;
+    if (s->ring == ring) nvn_repeat_slot_clear(s);
+}
+static inline void nvn_repeat_slot_publish(nvn_repeat_slot *s, int ring, uint64_t ticket, const uint64_t *pring_tk, double period, const int crop[4]) {
+    if (ring >= 0 && ticket && pring_tk[ring] == ticket) {
+        s->ring = ring; s->ticket = ticket; s->run = 0; s->period = period;
+        for (int i = 0; i < 4; i++) s->crop[i] = crop ? crop[i] : 0;
+    } else nvn_repeat_slot_clear(s);
+}
+static inline int nvn_repeat_slot_valid(const nvn_repeat_slot *s, const uint64_t *pring_tk) {
+    return s->ring >= 0 && s->ticket && pring_tk[s->ring] == s->ticket;
+}
 /* The hold keeps each picture up for its whole time, so a late picture moves all the later ones back. The delay cannot add
    up: the newest picture takes the place of any still waiting, so none waits longer than one picture's time. What is left
    is given back: once every one of the last NVN_GIVE_BACK_N pictures had more than a refresh to spare, both in the queue

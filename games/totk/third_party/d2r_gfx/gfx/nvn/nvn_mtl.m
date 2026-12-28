@@ -246,6 +246,8 @@ static int g_pq_inflight;   // 持 g_pq_mu：已提交给 GPU、完成回调还�
 int g_dm_present_link;   // 出图节拍模式（DM_PRESENT_LINK 的运行时值，同进程交替测量时直接改它）：0 = 自己取 drawable；1 = 显示节拍 60 Hz；2 = 120 Hz 节拍、游戏隔拍出一帧 | Present pacing mode (runtime value of DM_PRESENT_LINK, modified directly during same-process alternating measurement): 0 = acquire the drawable itself; 1 = display link at 60 Hz; 2 = display link at 120 Hz, the game presents a frame every other display-link tick
 static int g_present_latency = 1;
 static _Atomic int g_present_repeat = -1;   // TOTK_PRESENT_REPEAT / flag present_repeat (see present_again)
+static void repeat_clear_locked(void);
+void nvn_even_reset(void);   // hle_nvn.c
 static uint64_t g_pq_done;
 static uint64_t g_pq_read;
 static id<MTLResidencySet> g_res;
@@ -4533,10 +4535,10 @@ void dm_gfx_set_flag(const char *name, int v) {
     if (!strcmp(name, "mfx_upscale")) { mfxup_set(v < 0 ? !mfxup_enabled() : v); return; }   // TOTK_MFX_UPSCALE at run time (manual key 3 picture mode)
     if (!strcmp(name, "mfx_temporal")) { tup_set(v < 0 ? !tup_enabled() : v); return; }   // TOTK_MFX_TEMPORAL at run time (totk_taa.m)
     if (!strcmp(name, "tup_log")) { tup_log_frames(v); return; }
-    if (!strcmp(name, "mfx_interp")) { mfx_set(v); return; }
+    if (!strcmp(name, "mfx_interp")) { mfx_set(v); pthread_mutex_lock(&g_pq_mu); repeat_clear_locked(); pthread_mutex_unlock(&g_pq_mu); nvn_even_reset(); return; }
     if (!strcmp(name, "state_reporting")) { totk_sr_set(v); return; }   // TOTK_STATE_REPORTING while playing (A/B in one session)
     if (!strcmp(name, "mfx_mv_dyn")) { mfx_set_mv_dyn(v); return; }
-    if (!strcmp(name, "present_repeat")) { atomic_store(&g_present_repeat, v != 0); return; }
+    if (!strcmp(name, "present_repeat")) { atomic_store(&g_present_repeat, v != 0); if (!v) { pthread_mutex_lock(&g_pq_mu); repeat_clear_locked(); pthread_mutex_unlock(&g_pq_mu); } return; }
     if (!strcmp(name, "even_rate")) { void nvn_even_set(int); nvn_even_set(v); return; }
     if (!strcmp(name, "own_clock")) { void nvn_own_clock_set(int); nvn_own_clock_set(v); return; }
     if (!strcmp(name, "link_pause")) { void mtl_link_pause(int on); mtl_link_pause(v); MLOG("[flag] link_pause = %d (the display link stops calling back, as when the system stalls it)", v != 0); return; }   // tests the display-link rescue
@@ -23838,13 +23840,19 @@ uint64_t mtl_drawable_ns_take(void) { return atomic_exchange(&g_drawable_ns, 0);
 #if !TARGET_OS_OSX
 int front_display_link_hz(void);   /* runtime/frontend_ios.m */
 #else
-/* runtime/frontend.m: the refresh rate of the display the window is on (after PR #257). This weak default (0: ask for
-   the main display) is what builds without the Mac frontend link, such as probes; frontend.m's definition replaces it. */
+/* runtime/frontend.m: the refresh rate and capabilities of the display the window is on (after PR #257). Packed in a
+   single atomic (front_display_caps) so readers never observe torn cross-screen state; these weak defaults are what
+   builds without the Mac frontend link, such as probes. */
+enum { FRONT_DISP_HZ_MASK = 0xffffu, FRONT_DISP_HOLDS_80 = 1u << 16, FRONT_DISP_VARIABLE = 1u << 17 };
+__attribute__((weak)) uint32_t front_display_caps(void) { return 0; }
 __attribute__((weak)) int front_display_hz(void) { return 0; }
 __attribute__((weak)) int front_display_holds_80(void) { return 0; }   // runtime/frontend.m: the window's display can show a picture for 12.5 ms
 #endif
+int mtl_vr_active(void) { return vr_enabled(); }
 int mtl_display_holds_any(void) {
 #if TARGET_OS_OSX
+    uint32_t caps = front_display_caps();
+    if (caps) return ((caps & FRONT_DISP_HOLDS_80) != 0) && ((int)(caps & FRONT_DISP_HZ_MASK) == 120);
     return front_display_holds_80() && mtl_display_hz() == 120;   // ProMotion: a picture lasts any number of 1/240 s from 8.3 ms up
 #else
     return 0;
@@ -23881,16 +23889,20 @@ int mtl_display_hz(void) {
    display that can hold a picture for 12.5 ms (nvn_pair_link_hz). */
 int nvn_even_link_rate(void);   // hle_nvn.c
 int mtl_link_hz(void) {
-    int hz = mtl_display_hz();
+    if (!front_metal_layer()) return 0;
 #if TARGET_OS_OSX
-    if (mtl_display_holds_any()) { int even = nvn_even_link_rate(); if (even) return even; }
+    uint32_t caps = front_display_caps();
+    int hz = caps ? (int)(caps & FRONT_DISP_HZ_MASK) : mtl_display_hz();
+    if (vr_enabled()) return hz;
+    int holds80 = caps ? ((caps & FRONT_DISP_HOLDS_80) != 0) : front_display_holds_80();
+    if (holds80 && hz == 120) { int even = nvn_even_link_rate(); if (even) return even; }
 #if defined(GAME_OOT) || defined(GAME_TOTK2)
-    return nvn_pair_link_hz(hz, mfx_enabled() == MFX_40 ? 40 : 0, front_display_holds_80());
+    return nvn_pair_link_hz(hz, mfx_enabled() == MFX_40 ? 40 : 0, holds80);
 #else
     return hz;
 #endif
 #else
-    return hz;
+    return mtl_display_hz();
 #endif
 }
 static _Atomic uint64_t g_present_stall_ns;   // 单测用：出图线程每次出图前额外停顿（模拟 drawable 迟迟不可用） | For unit tests: an extra pause before each present on the present thread (simulating a drawable that stays unavailable)
@@ -24450,9 +24462,10 @@ static uint64_t g_pring_n, g_pring_full;
    with no new picture shows the last one again, so macOS gets a picture at every refresh, as with 60+60. Given one at every
    second refresh it shows them for 12.5 and 20.8 ms in turn, for tens of seconds at a time (2026-12-27). Each picture then
    stays up for two refreshes whatever paced the game (the hold below): one handed over next to a refresh went up one early. */
-static int g_pring_last = -1, g_repeat_run; static uint64_t g_pring_last_tk, g_repeat_n; static double g_pring_last_period; static int g_pring_last_crop[4];   // g_pq_mu
+static nvn_repeat_slot g_repeat_slot = {.ring = -1}; static uint64_t g_repeat_n;   // g_pq_mu
 #define REPEAT_MAX_S 0.05   // in a row; a game that stopped presenting is left alone
 static nvn_give_back g_give_back; static nvn_drain g_drain; static uint64_t g_give_back_n, g_drain_n;   // g_pq_mu
+static void repeat_clear_locked(void) { nvn_repeat_slot_clear(&g_repeat_slot); g_give_back.n = 0; g_drain.at = 0; }
 __attribute__((weak)) int front_display_variable(void) { return 0; }   // runtime/frontend.m: the window's display can vary its refresh
 #if defined(GAME_OOT) || defined(GAME_TOTK2)
 enum { PRESENT_REPEAT_DEFAULT = 1 };
@@ -24461,7 +24474,7 @@ enum { PRESENT_REPEAT_DEFAULT = 0 };
 #endif
 static int present_repeat_on(void) {
     int v = atomic_load(&g_present_repeat);
-    if (v < 0) { const char *e = getenv("TOTK_PRESENT_REPEAT"); v = e && *e ? strcmp(e, "0") != 0 : PRESENT_REPEAT_DEFAULT; atomic_store(&g_present_repeat, v); }
+    if (v < 0) { const char *e = getenv("TOTK_PRESENT_REPEAT"); v = e && *e ? strcmp(e, "0") != 0 : (PRESENT_REPEAT_DEFAULT && !getenv("TOTK_BENCH_FRAMES")); atomic_store(&g_present_repeat, v); }
     return v;
 }
 static int pring_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("TOTK_PRESENT_RING"); v = !(e && !strcmp(e, "0")); } return v; }
@@ -25079,17 +25092,30 @@ static const char *window_seen(void) { int v = runtime_front_window_visible(); r
 __attribute__((weak)) int dm_focus_now(void) { return 1; }   // 宿主 hle_oe.c 提供强定义；图形单测不链宿主时视为一直激活 | The host's hle_oe.c provides the strong definition; when graphics unit tests do not link the host it is treated as always active
 __attribute__((weak)) uint64_t dm_focus_in_since(void) { return 0; }
 static int repeat_fits(double period) {   // the refreshes a picture is up for, without generated pictures (they fill the refresh); 0: no repeats
-    if (!present_repeat_on() || mfx_enabled() || hdr_on() || nogpu() || !g_blit_pso) return 0;
+    if (!present_repeat_on() || mfx_enabled() || hdr_on() || nogpu() || !g_blit_pso || vr_enabled()) return 0;
+#if TARGET_OS_OSX
+    uint32_t caps = front_display_caps();
+    int variable = caps ? ((caps & FRONT_DISP_VARIABLE) != 0) : front_display_variable();
+    int even = nvn_even_link_rate();
+    int hz = even && caps && ((caps & FRONT_DISP_HOLDS_80) != 0) && ((int)(caps & FRONT_DISP_HZ_MASK) == 120)
+        ? even : (caps ? (int)(caps & FRONT_DISP_HZ_MASK) : mtl_link_hz());
+    return nvn_repeat_ticks(hz, variable, period);
+#else
     return nvn_repeat_ticks(mtl_link_hz(), front_display_variable(), period);
+#endif
 }
 static void present_again(id<CAMetalDrawable> dr) {   // display-link thread, g_pq_mu held on entry, released here
-    int ring = g_pring_last; uint64_t ticket = g_pring_last_tk; int saved[4], own[4]; memcpy(saved, g_pring_last_crop, sizeof saved);
-    if (ring < 0 || g_repeat_run >= REPEAT_MAX_S * mtl_link_hz() || !repeat_fits(g_pring_last_period)) { pthread_mutex_unlock(&g_pq_mu); return; }
+    if (!nvn_repeat_slot_valid(&g_repeat_slot, g_pring_tk) || !g_pring[g_repeat_slot.ring] ||
+        g_repeat_slot.run >= REPEAT_MAX_S * mtl_link_hz() || !repeat_fits(g_repeat_slot.period)) { pthread_mutex_unlock(&g_pq_mu); return; }
+    int ring = g_repeat_slot.ring; uint64_t ticket = g_repeat_slot.ticket; int saved[4], own[4]; memcpy(saved, g_repeat_slot.crop, sizeof saved);
     { int hz = mtl_link_hz(); pdiag_ent de = g_pdiag[(ticket - 1) % PRING]; pres_ent pe = g_pres[(ticket - 1) % PRING];
-      if (ticket > 1 && de.n == ticket - 1 && nvn_drain_take(&g_drain, ticket, de.target, pe.n == ticket - 1 ? pe.t : 0, CACurrentMediaTime(), 1.0 / hz)) { g_repeat_run++; g_drain_n++; pthread_mutex_unlock(&g_pq_mu); return; } }
-    int alloc_i = (int)((ticket * 2 + 2 + (uint64_t)g_repeat_run) % 3);
-    g_repeat_run++; g_repeat_n++; g_pring_busy[ring]++;
+      if (ticket > 1 && de.n == ticket - 1 && nvn_drain_take(&g_drain, ticket, de.target, pe.n == ticket - 1 ? pe.t : 0, CACurrentMediaTime(), 1.0 / hz)) { g_repeat_slot.run++; g_drain_n++; pthread_mutex_unlock(&g_pq_mu); return; } }
+    int alloc_i = (int)((ticket * 2 + 2 + (uint64_t)g_repeat_slot.run) % 3);
+    g_repeat_slot.run++; g_repeat_n++; g_pring_busy[ring]++;
     while (g_present_alloc_busy[alloc_i]) pthread_cond_wait(&g_pq_cv, &g_pq_mu);
+    if (!nvn_repeat_slot_valid(&g_repeat_slot, g_pring_tk) || g_repeat_slot.ring != ring || g_repeat_slot.ticket != ticket || !repeat_fits(g_repeat_slot.period)) {
+        g_pring_busy[ring]--; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu); return;
+    }
     pthread_mutex_unlock(&g_pq_mu);
     id<MTLTexture> src = g_pring[ring]; const int *crop = nvn_ring_present_crop(g_pring_pic[ring], src.width, src.height, saved, own);
     [g_present_alloc4[alloc_i] reset];
@@ -25098,7 +25124,7 @@ static void present_again(id<CAMetalDrawable> dr) {   // display-link thread, g_
     [cb beginCommandBufferWithAllocator:g_present_alloc4[alloc_i]];
     t_present_repeat = 1; int drawn = present_encode_m4(cb, src, dr.texture, crop, alloc_i); t_present_repeat = 0;
     if (!drawn) { [cb endCommandBuffer]; [g_q4 signalDrawable:dr];
-        pthread_mutex_lock(&g_pq_mu); g_pring_busy[ring]--; pthread_mutex_unlock(&g_pq_mu); return; }
+        pthread_mutex_lock(&g_pq_mu); g_pring_busy[ring]--; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu); return; }
     [cb endCommandBuffer];
     TotkCommitOptions *o = [TotkCommitOptions new];
     [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
@@ -25171,7 +25197,7 @@ static void present_again(id<CAMetalDrawable> dr) {   // display-link thread, g_
     if (interp < 0) g_pdiag[ticket % PRING] = (pdiag_ent){ticket, it.t_in, CACurrentMediaTime(), tts, 0, (int)(ticket - first)};   // the pacing record (@pq_* columns)
     g_pq_read = interp >= 0 ? ticket - 1 : ticket;
     int ring = interp < 0 ? it.ring : -1;
-    g_pring_last = ring; g_pring_last_tk = ticket; g_pring_last_period = it.period; g_repeat_run = 0; memcpy(g_pring_last_crop, it.crop, sizeof it.crop);
+    nvn_repeat_slot_clear(&g_repeat_slot);
     if (ring >= 0) g_pring_busy[ring]++;   // in the section that moves the queue past its ticket: never free in between (a present of another size replaces the slot's texture)
     if (ticket > first) { g_link_dropped += ticket - first; for (uint64_t k = first; k < ticket; k++) g_pres[k % PRING] = (pres_ent){k, -1}; }   // 被合并丢弃的旧帧记「未上屏」，上屏统计如实算掉帧 | Old frames merged and dropped are recorded as "not presented", so the present statistics honestly count them as dropped frames
     if (ticket > 1 && g_pq_done < ticket - 1) g_pq_done = ticket - 1;
@@ -25181,13 +25207,18 @@ static void present_again(id<CAMetalDrawable> dr) {   // display-link thread, g_
     t_pn_ring = ring;
     @autoreleasepool { submitted = present_now(&it.t, it.period, it.frame, ticket, it.crop, update.drawable, update.targetPresentationTimestamp, interp); }
     t_pn_ring = -1;
-    if (ring >= 0 && !submitted) { pthread_mutex_lock(&g_pq_mu); g_pring_busy[ring]--; pthread_mutex_unlock(&g_pq_mu); }
+    pthread_mutex_lock(&g_pq_mu);
+    if (submitted && interp < 0 && ring >= 0)
+        nvn_repeat_slot_publish(&g_repeat_slot, ring, ticket, g_pring_tk, it.period, it.crop);
+    else if (ring >= 0 && !submitted) {
+        g_pring_busy[ring]--;
+        pthread_cond_broadcast(&g_pq_cv);
+    }
     if (!submitted && interp < 0) {
-        pthread_mutex_lock(&g_pq_mu);
         if (ticket > g_pq_done) g_pq_done = ticket;
         pthread_cond_broadcast(&g_pq_cv);
-        pthread_mutex_unlock(&g_pq_mu);
     }
+    pthread_mutex_unlock(&g_pq_mu);
 }
 @end
 
@@ -25266,6 +25297,7 @@ static void link_sync(void) {   // 游戏出图线程每帧调：把节拍对象
 // These frames will not be seen anyway: discard them directly (accounted as dropped frames) and only wait for the one present already submitted to the GPU to finish.
 static void present_drop_for_suspend(void) {
     pthread_mutex_lock(&g_pq_mu);
+    repeat_clear_locked();
     if (g_link_owns_layer) {
         uint64_t n = g_pq_in - g_pq_read;
         for (uint64_t k = g_pq_read + 1; k <= g_pq_in; k++) g_pres[k % PRING] = (pres_ent){k, -1};
@@ -25287,7 +25319,7 @@ static void *present_main(void *arg) {
         while (g_pq_read == g_pq_in || g_link_owns_layer) pthread_cond_wait(&g_pq_cv, &g_pq_mu);   // 节拍模式下由节拍回调取；空队列看「已取出」；「已完成」要等上屏提交的 feedback，落后于取出 | In display-link mode the display-link callback takes them; an empty queue is judged by "taken"; "done" has to wait for the feedback of the present submit and lags behind taken
         pq_item it = g_pq[g_pq_read % PQ];
         uint64_t ticket = ++g_pq_read; g_classic_busy = 1;
-        g_pring_last = -1; if (it.ring >= 0) g_pring_busy[it.ring]++;   // as in the display link's callback
+        repeat_clear_locked(); if (it.ring >= 0) g_pring_busy[it.ring]++;   // as in the display link's callback
         pthread_mutex_unlock(&g_pq_mu);
         int submitted;
         /* TOTK_MFX without the display link: the interpolated picture for at least one refresh (at most half a game frame),
@@ -25449,7 +25481,11 @@ uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
 #if defined(GAME_SPLR) && !TARGET_OS_IPHONE
     if (mfx_enabled()) g_mfx.canvas = 0;  // each interpolated pair requires a fresh compose
 #endif
-    if (mfx_latch() && !mfx_enabled()) { g_mfx.scene_done = g_mfx.ui_cleared = g_mfx.depth_done = g_mfx.want_cam = 0; BOTW_MFX_FRAME_RESET() }   // key 2 / flag mfx_interp: the next frame is fully on or off
+    if (mfx_latch()) {
+        pthread_mutex_lock(&g_pq_mu); repeat_clear_locked(); pthread_mutex_unlock(&g_pq_mu);
+        nvn_even_reset();
+        if (!mfx_enabled()) { g_mfx.scene_done = g_mfx.ui_cleared = g_mfx.depth_done = g_mfx.want_cam = 0; BOTW_MFX_FRAME_RESET() }   // key 2 / flag mfx_interp: the next frame is fully on or off
+    }
     if (t && !mfx_enabled() && uw_ratio()) uw_note_present(t);   // key 4: the canvas search (TOTK_MFX does it in mfx_present_frame)
     mtl_wb_eager();
     g_uw_ui = 0;
@@ -25475,8 +25511,8 @@ uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
     id<MTLTexture> rsrc = t && pring_on() && link_on() && islot < 0 && !mfx_enabled() && !nogpu() ? tex_mtl(t) : nil;
     if (rsrc && rsrc.textureType == MTLTextureType2D && rsrc.sampleCount == 1) {
         pthread_mutex_lock(&g_pq_mu);
-        for (int i = 0; i < PRING_N && ring < 0; i++) if (g_pring_tk[i] <= g_pq_read && !g_pring_busy[i] && !(i == g_pring_last && present_repeat_on())) ring = i;
-        if (ring >= 0) g_pring_tk[ring] = UINT64_MAX;   // being filled
+        for (int i = 0; i < PRING_N && ring < 0; i++) if (g_pring_tk[i] <= g_pq_read && !g_pring_busy[i] && !(i == g_repeat_slot.ring && present_repeat_on())) ring = i;
+        if (ring >= 0) nvn_repeat_slot_reclaim(&g_repeat_slot, ring, g_pring_tk);   // being filled; clears any stale repeat slot pointing here
         pthread_mutex_unlock(&g_pq_mu);
         if (ring < 0) g_pring_full++;
         else {

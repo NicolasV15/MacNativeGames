@@ -62,5 +62,38 @@ int main(void) {
         printf("%3d Hz queue one too long, %-14s late %4d of 1200, at the end %3d\n", hz, fix ? "with the fix:" : "without:", late, tail);
         if (fix ? tail || late > 20 : !tail) { puts("FAIL the queue"); bad = 1; }
     }
+    /* Regression (#1): present_repeat ring-slot ownership under toggle-off + reclaim + toggle-on and failed submits */
+    {
+        uint64_t pring_tk[5] = {0, 0, 0, 0, 0};
+        const int crop[4] = {0, 0, 1920, 1080};
+        nvn_repeat_slot slot = {.ring = -1};
+        /* 1. Publish after submit succeeds with matching ticket -> valid */
+        pring_tk[2] = 42;
+        nvn_repeat_slot_publish(&slot, 2, 42, pring_tk, P, crop);
+        if (!nvn_repeat_slot_valid(&slot, pring_tk) || slot.ring != 2 || slot.ticket != 42 || slot.crop[2] != 1920) {
+            puts("FAIL repeat_slot publish"); bad = 1;
+        }
+        /* 2. Toggle off, reclaim slot 2 (now being overwritten), toggle back on -> must NOT be valid */
+        nvn_repeat_slot_reclaim(&slot, 2, pring_tk);
+        if (slot.ring != -1 || slot.ticket != 0 || pring_tk[2] != UINT64_MAX || nvn_repeat_slot_valid(&slot, pring_tk)) {
+            puts("FAIL repeat_slot reclaim"); bad = 1;
+        }
+        /* 3. Even if slot 2 gets a new ticket 43, a stale repeat_slot referencing 42 must be rejected */
+        slot.ring = 2; slot.ticket = 42; pring_tk[2] = 43;
+        if (nvn_repeat_slot_valid(&slot, pring_tk)) { puts("FAIL repeat_slot stale ticket"); bad = 1; }
+        /* 4. Reclaim racing between present_now submit and publish: publish must refuse mismatched ticket and clear */
+        pring_tk[3] = 99;
+        nvn_repeat_slot_reclaim(&slot, 3, pring_tk); /* pring_tk[3] = UINT64_MAX */
+        nvn_repeat_slot_publish(&slot, 3, 99, pring_tk, P, crop);
+        if (slot.ring != -1 || nvn_repeat_slot_valid(&slot, pring_tk)) { puts("FAIL repeat_slot publish after reclaim"); bad = 1; }
+        /* 5. Reclaiming a different ring slot leaves an unrelated valid repeat slot untouched */
+        pring_tk[1] = 100; pring_tk[4] = 98;
+        nvn_repeat_slot_publish(&slot, 1, 100, pring_tk, P, crop);
+        nvn_repeat_slot_reclaim(&slot, 4, pring_tk);
+        if (!nvn_repeat_slot_valid(&slot, pring_tk) || slot.ring != 1 || slot.ticket != 100) {
+            puts("FAIL repeat_slot unrelated reclaim"); bad = 1;
+        }
+        puts("repeat_slot reclaim/toggle/publish races: ok");
+    }
     return bad;
 }
