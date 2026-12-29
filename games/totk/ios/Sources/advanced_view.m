@@ -11,6 +11,7 @@ static const unsigned SCENE_WIDTHS[] = {0, 2560, 1920, 1600, 1280, 960, 800, 640
 #else
 static const unsigned SCENE_WIDTHS[] = {0, 1920, 1600, 1280, 960, 800, 640};   /* 0: automatic */
 #endif
+#if !SHELL_PORT
 static BOOL screen_has_120hz(void) {
 #if TARGET_OS_VISION
     return NO;
@@ -18,6 +19,7 @@ static BOOL screen_has_120hz(void) {
     return UIScreen.mainScreen.maximumFramesPerSecond >= 120;
 #endif
 }
+#endif
 static const int HUD_MODES[] = {HUD_MODE_OFF, HUD_MODE_BARE, HUD_MODE_MINIMAL, HUD_MODE_ALL, HUD_MODE_FULL};
 static NSString *hud_title(int mode) {
     switch (mode) {
@@ -44,6 +46,9 @@ static const unsigned SCENE_COUNT = sizeof SCENE_WIDTHS / sizeof *SCENE_WIDTHS;
     pp_metalfx _mfx;
     UILabel *_profileLabel;
     UISegmentedControl *_mode, *_fps, *_aspect;
+#if !SHELL_PORT
+    UISegmentedControl *_mfxInterp;
+#endif
     UIButton *_scene, *_metalfx, *_hud, *_play;
     UISwitch *_taa;
     NSMutableDictionary<NSValue *, UILabel *> *_effects;   // control -> the line under it
@@ -73,7 +78,11 @@ static const unsigned SCENE_COUNT = sizeof SCENE_WIDTHS / sizeof *SCENE_WIDTHS;
     UIStackView *bar = [[UIStackView alloc] initWithArrangedSubviews:@[back, title, _profileLabel]];
     bar.distribution = UIStackViewDistributionEqualCentering; bar.alignment = UIStackViewAlignmentCenter;
 
+#if defined(GAME_TOTK2) || defined(GAME_BOTW2)
+    _mode = [self segments:@[T(@"掌机", @"Handheld"), T(@"底座", @"Docked")] action:@selector(modeChanged)];
+#else
     _mode = [self segments:@[T(@"掌机 720p", @"Handheld 720p"), T(@"底座 1080p", @"Docked 1080p")] action:@selector(modeChanged)];
+#endif
     _scene = [self menuButton];
     _metalfx = [self menuButton];
     _taa = [UISwitch new]; [_taa addTarget:self action:@selector(taaChanged) forControlEvents:UIControlEventValueChanged];
@@ -86,7 +95,11 @@ static const unsigned SCENE_COUNT = sizeof SCENE_WIDTHS / sizeof *SCENE_WIDTHS;
     NSMutableArray<UIView *> *controls = [NSMutableArray array];
     [self add:T(@"模式", @"Mode") control:_mode rows:rows controls:controls];
 #if !SHELL_PORT   // a port draws its own scene and has no edge smoothing of ours (port_features.h)
+#if defined(GAME_TOTK2) || defined(GAME_BOTW2)
+    [self add:T(@"输出分辨率", @"Output resolution") control:_scene rows:rows controls:controls];
+#else
     [self add:T(@"场景", @"Scene") control:_scene rows:rows controls:controls];
+#endif
 #endif
     [self add:@"MetalFX" control:_metalfx rows:rows controls:controls];
 #if !SHELL_PORT
@@ -94,6 +107,12 @@ static const unsigned SCENE_COUNT = sizeof SCENE_WIDTHS / sizeof *SCENE_WIDTHS;
 #endif
 #if SHELL_FPS_CHOICE   // Super Mario Odyssey runs at its own 60
     [self add:T(@"帧率", @"Frame rate") control:_fps rows:rows controls:controls];
+#endif
+#if !SHELL_PORT
+    if (screen_has_120hz()) {
+        _mfxInterp = [self segments:@[T(@"关", @"Off"), @"40→80", @"60→120", T(@"不限", @"Max")] action:@selector(mfxInterpChanged)];
+        [self add:T(@"MetalFX 补帧", @"MetalFX interp") control:_mfxInterp rows:rows controls:controls];
+    }
 #endif
 #if !defined(GAME_BOTW) && !SHELL_PORT   // Breath of the Wild's aspect key means ultrawide (a separate change); the ports have none
     _aspect = [self segments:@[T(@"填满", @"Fill"), @"16:9"] action:@selector(aspectChanged)];
@@ -165,6 +184,8 @@ static NSString *scene_title(unsigned w) {
 static NSString *metalfx_title(pp_metalfx m) {
 #if SHELL_PORT
     if (m != PP_MFX_OFF) return T(@"到屏幕", @"To the screen");
+#elif defined(GAME_TOTK2) || defined(GAME_BOTW2)
+    return m == PP_MFX_OFF ? T(@"关", @"Off") : m == PP_MFX_SCREEN ? T(@"到屏幕", @"To the screen") : T(@"场景（NS2 无效）", @"Scene (unused on NS2)");
 #endif
     return m == PP_MFX_OFF ? T(@"关", @"Off") : m == PP_MFX_SCENE ? T(@"场景", @"Scene") : T(@"场景＋屏幕", @"Scene + screen");
 }
@@ -193,7 +214,7 @@ static NSString *metalfx_title(pp_metalfx m) {
     [self title:_scene text:scene_title(_pic.scene_w)];
     NSMutableArray<UIAction *> *mfx = [NSMutableArray array];
     for (int m = PP_MFX_OFF; m <= PP_MFX_SCREEN; m++) {
-#if SHELL_PORT   // no smaller scene to upscale (port_features.h): MetalFX is the picture to the screen, as on their Macs
+#if SHELL_PORT || defined(GAME_TOTK2) || defined(GAME_BOTW2)   // no smaller scene to upscale (port_features.h / NS2 renders directly at TOTK_OUTPUT_RES)
         if (m == PP_MFX_SCENE) continue;
 #endif
         UIAction *a = [UIAction actionWithTitle:metalfx_title((pp_metalfx)m) image:nil identifier:nil handler:^(UIAction *x) { (void)x; [weak setMetalfx:(pp_metalfx)m]; }];
@@ -217,15 +238,28 @@ static NSString *metalfx_title(pp_metalfx m) {
 
     unsigned w = pp_scene_effective(&_pic, PP_THIS_GAME), limit = pp_scene_limit(&_pic, PP_THIS_GAME);
     BOOL docked = _pic.mode == PP_DOCKED;
+#if defined(GAME_TOTK2) || defined(GAME_BOTW2)
+    [self effect:_mode text:docked
+        ? T(@"游戏的底座设置，默认输出 1920×1080，最高支持 2560×1440 底座输出。", @"The game's docked settings, 1920×1080 output by default, up to 2560×1440 docked.")
+        : T(@"掌机设置，默认输出 1280×720，最高支持 1920×1080。", @"Handheld settings, 1280×720 output by default, up to 1920×1080.")];
+    [self effect:_scene text:_pic.scene_w > w
+        ? [NSString stringWithFormat:T(@"掌机模式最高 %u×%u：输出分辨率用 %u×%u。", @"Handheld goes up to %u×%u: output runs at %u×%u."), limit, limit * 9 / 16, w, w * 9 / 16]
+        : [NSString stringWithFormat:T(@"NS2 输出分辨率 %u×%u（底座最高 2560×1440）：越低越凉、越省电。", @"NS2 output resolution %u×%u (up to 2560×1440 docked): lower runs cooler and saves battery."), w, w * 9 / 16]];
+#else
     [self effect:_mode text:docked
         ? T(@"游戏的底座设置，输出 1920×1080。", @"The game's docked settings, 1920×1080 output.")
         : T(@"掌机设置，输出 1280×720。", @"Handheld settings, 1280×720 output.")];
     [self effect:_scene text:_pic.scene_w > w
         ? [NSString stringWithFormat:T(@"掌机模式最高 %u×%u：场景用 %u×%u。", @"Handheld goes up to %u×%u: the scene runs at %u×%u."), limit, limit * 9 / 16, w, w * 9 / 16]
         : [NSString stringWithFormat:T(@"场景 %u×%u。只影响 3D 世界：越低越凉、越省电，画面也越软。", @"Scene %u×%u. The 3D world only: lower runs cooler and saves battery, with a softer picture."), w, w * 9 / 16]];
+#endif
 #if SHELL_PORT   // as their Macs' picture row: MetalFX enlarges the game's picture to the screen's own pixels
     NSString *mfxText = _mfx == PP_MFX_OFF ? T(@"系统直接拉伸到屏幕。", @"The system scales the picture to the screen.")
         : T(@"MetalFX 把游戏画面放大到屏幕的原生像素：更清晰，更耗 GPU。", @"MetalFX enlarges the game's picture to the screen's own pixels: sharper, heavier on the GPU.");
+#elif defined(GAME_TOTK2) || defined(GAME_BOTW2)
+    NSString *mfxText = _mfx == PP_MFX_OFF ? T(@"系统直接把输出分辨率拉伸到屏幕。", @"The system scales the output resolution to the screen.")
+        : _mfx == PP_MFX_SCREEN ? T(@"MetalFX 把 NS2 输出画面放大到屏幕原生像素（底座最高支持 2560×1440 输出）：最清晰，更耗 GPU。", @"MetalFX enlarges the NS2 output picture to the screen's native pixels (up to 2560×1440 docked output): the sharpest, heavier on the GPU.")
+        : T(@"NS2 直接以输出分辨率渲染，无场景阶段放大；请选择“到屏幕”以放大到屏幕原生像素。", @"NS2 renders directly at the output resolution with no scene upscale stage; choose To the screen to enlarge to the screen's native pixels.");
 #else
     NSString *mfxText = _mfx == PP_MFX_OFF ? T(@"游戏自己的放大。", @"The game's own upscale.")
         : !pp_mfx_scene_acts(&_pic, PP_THIS_GAME) ? T(@"场景不比画布小：MetalFX 没有场景要放大。", @"The scene is not smaller than the canvas: MetalFX has no scene to upscale.")
@@ -249,6 +283,22 @@ static NSString *metalfx_title(pp_metalfx m) {
 #endif
     if (_aspect) [self effect:_aspect text:_pic.aspect_169 ? T(@"16:9，上下或左右加黑边。", @"16:9 with bars.")
                                                            : T(@"填满屏幕，不拉伸：镜头按屏幕比例取景。", @"Fills the screen without stretching: the camera takes the screen's shape.")];
+#if !SHELL_PORT
+    if (_mfxInterp) {
+        _mfxInterp.selectedSegmentIndex = _pic.mfx_interp == 40 ? 1 : _pic.mfx_interp == 60 ? 2 : _pic.mfx_interp == 120 ? 3 : 0;
+        [self effect:_mfxInterp text:_pic.mfx_interp == 40
+            ? T(@"40→80 fps：游戏渲染 40 fps，MetalFX 补帧至 80 fps（自动启用 120 Hz ProMotion）。",
+                @"40→80 fps: renders at 40 fps, MetalFX interpolates to 80 fps (enables 120 Hz ProMotion).")
+            : _pic.mfx_interp == 60
+            ? T(@"60→120 fps：游戏渲染 60 fps，MetalFX 补帧至 120 fps（自动启用 120 Hz ProMotion）。",
+                @"60→120 fps: renders at 60 fps, MetalFX interpolates to 120 fps (enables 120 Hz ProMotion).")
+            : _pic.mfx_interp == 120
+            ? T(@"不限补帧（interpmax）：每个真实帧后补一帧，最高至 120 Hz ProMotion 刷新率。",
+                @"Max interpolation (interpmax): interpolates every real frame up to 120 Hz ProMotion.")
+            : T(@"关闭 MetalFX 补帧。开启后自动启用 120 Hz ProMotion 显示链路。",
+                @"MetalFX frame interpolation off. Enabling it automatically activates 120 Hz ProMotion.")];
+    }
+#endif
 }
 - (void)setHud:(int)mode {
     fps_overlay_set_hud_mode(mode);
@@ -268,8 +318,16 @@ static NSString *metalfx_title(pp_metalfx m) {
         NSInteger idx = _fps.selectedSegmentIndex;
         _pic.fps = (idx >= 0 && idx < 4) ? rates[idx] : 60;
     } else _pic.fps = _fps.selectedSegmentIndex == 0 ? 30 : 60;
-    _pic.present_60 = 0; [self changed];
+    _pic.present_60 = 0; _pic.mfx_interp = 0; [self changed];
 }
+#if !SHELL_PORT
+- (void)mfxInterpChanged {
+    static const int modes[] = {0, 40, 60, 120};
+    NSInteger idx = _mfxInterp.selectedSegmentIndex;
+    _pic.mfx_interp = (idx >= 0 && idx < 4) ? modes[idx] : 0;
+    [self changed];
+}
+#endif
 - (void)aspectChanged { _pic.aspect_169 = _aspect.selectedSegmentIndex == 1; [self changed]; }
 - (void)setMetalfx:(pp_metalfx)m {
     _mfx = m;
@@ -303,7 +361,7 @@ static NSString *metalfx_title(pp_metalfx m) {
         [self setHud:HUD_MODES[i]];
     } else if (at == _metalfx) {
         int n = (int)_mfx + d; n = n < PP_MFX_OFF ? PP_MFX_OFF : n > PP_MFX_SCREEN ? PP_MFX_SCREEN : n;
-#if SHELL_PORT
+#if SHELL_PORT || defined(GAME_TOTK2) || defined(GAME_BOTW2)
         n = d > 0 ? PP_MFX_SCREEN : PP_MFX_OFF;
 #endif
         [self setMetalfx:(pp_metalfx)n];

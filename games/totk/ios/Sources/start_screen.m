@@ -89,7 +89,7 @@ static NSString *T(NSString *z, NSString *e) { return zh() ? z : e; }
         _metalfx = [[UISegmentedControl alloc] initWithItems:@[T(@"关", @"Off"), mfx == PP_MFX_SCREEN ? T(@"开（到屏幕）", @"On (to the screen)") : T(@"开", @"On")]];
         _metalfx.selectedSegmentIndex = mfx == PP_MFX_OFF ? 0 : 1;
         _lastMfxOn = mfx == PP_MFX_SCREEN ? PP_MFX_SCREEN : PP_MFX_SCENE;
-#if SHELL_PORT   // no scene stage of its own: MetalFX on is the canvas to the screen
+#if SHELL_PORT || defined(GAME_TOTK2) || defined(GAME_BOTW2)   // no scene stage of its own: MetalFX on is the output to the screen
         _lastMfxOn = PP_MFX_SCREEN;
 #endif
         for (UISegmentedControl *c in @[_profile, _metalfx]) {
@@ -104,6 +104,8 @@ static NSString *T(NSString *z, NSString *e) { return zh() ? z : e; }
         mfxNote = [UILabel new];
 #if SHELL_PORT
         mfxNote.text = T(@"MetalFX 把画面放大到屏幕：更清晰，更耗 GPU。", @"MetalFX enlarges the picture to the screen: sharper, heavier on the GPU.");
+#elif defined(GAME_TOTK2) || defined(GAME_BOTW2)
+        mfxNote.text = T(@"MetalFX 把输出画面放大到屏幕：更清晰，更耗 GPU。", @"MetalFX enlarges the output picture to the screen: sharper, heavier on the GPU.");
 #else
         mfxNote.text = T(@"MetalFX 放大场景：更清晰，几乎不耗性能。", @"MetalFX upscales the scene: sharper, at almost no cost.");
 #endif
@@ -269,12 +271,45 @@ static NSString *T(NSString *z, NSString *e) { return zh() ? z : e; }
         } }
     }
 #endif
+#if defined(GAME_TOTK2) || defined(GAME_BOTW2)
+    {
+        switch ([self chosenProfile]) {
+        case PP_QUALITY:
+            _profileNote.text = T(@"底座模式，输出 1920×1080，边缘平滑，60 fps（进阶最高支持 2560×1440 底座输出）。最清晰；会发热。",
+                                  @"Docked, 1920×1080 output, smooth edges, 60 fps (up to 2560×1440 docked in Advanced). The sharpest; runs warm.");
+            return;
+        case PP_PERFORMANCE:
+            _profileNote.text = T(@"掌机模式，输出 1280×720，60 fps。流畅、均衡。",
+                                  @"Handheld, 1280×720 output, 60 fps. Smooth and balanced.");
+            return;
+        case PP_ECONOMY:
+            _profileNote.text = T(@"掌机模式，输出 960×540，30 fps。发热最少，最省电。",
+                                  @"Handheld, 960×540 output, 30 fps. The coolest, easiest on the battery.");
+            return;
+        default: {
+            unsigned w = pp_scene_effective(&pic, PP_THIS_GAME);
+            NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithObjects:
+                pic.mode == PP_DOCKED ? T(@"底座", @"Docked") : T(@"掌机", @"Handheld"),
+                [NSString stringWithFormat:T(@"输出 %u×%u%@", @"%u×%u output%@"), w, w * 9 / 16,
+                 pic.scene_w > w ? T(@"（掌机上限）", @" (the handheld limit)") : @""],
+                [NSString stringWithFormat:@"%d fps", pic.fps], nil];
+            if (pic.mfx_interp)
+                [parts addObject:pic.mfx_interp == 40 ? T(@"补帧 40→80", @"Interp 40→80")
+                               : pic.mfx_interp == 60 ? T(@"补帧 60→120", @"Interp 60→120")
+                               : T(@"补帧不限", @"Interp Max")];
+            if (pic.taa) [parts addObject:T(@"边缘平滑", @"smooth edges")];
+            _profileNote.text = [NSString stringWithFormat:T(@"自定义：%@。在“进阶”里修改。", @"Custom: %@. Change it under Advanced."),
+                                 [parts componentsJoinedByString:@" · "]];
+            return;
+        } }
+    }
+#endif
     switch ([self chosenProfile]) {
     case PP_QUALITY:
         _profileNote.text = T(@"1080p，场景 1600×900，边缘平滑，30 fps。最清晰；会发热。",
                               @"1080p with a 1600×900 scene, smooth edges, 30 fps. The sharpest; runs warm."); break;
     case PP_PERFORMANCE: {   /* the game's own handheld scene: 960x540, 1280x720 on Tears of the Kingdom 1.0 / 1.2.1 (after PR #2287) */
-        pp_picture perf; pp_profile_picture(PP_PERFORMANCE, &perf);
+        pp_picture perf; pp_profile_picture_for(PP_PERFORMANCE, PP_THIS_GAME, &perf);
         unsigned w = pp_scene_effective(&perf, PP_THIS_GAME);
         _profileNote.text = [NSString stringWithFormat:T(@"720p，场景 %u×%u，60 fps。流畅、均衡。", @"720p with a %u×%u scene, 60 fps. Smooth and balanced."),
                              w, w * 9 / 16]; break; }
@@ -288,6 +323,10 @@ static NSString *T(NSString *z, NSString *e) { return zh() ? z : e; }
             [NSString stringWithFormat:T(@"场景 %u×%u%@", @"%u×%u scene%@"), w, w * 9 / 16,
              pic.scene_w > w ? T(@"（掌机上限）", @" (the handheld limit)") : @""],
             [NSString stringWithFormat:@"%d fps", pic.fps], nil];
+        if (pic.mfx_interp)
+            [parts addObject:pic.mfx_interp == 40 ? T(@"补帧 40→80", @"Interp 40→80")
+                           : pic.mfx_interp == 60 ? T(@"补帧 60→120", @"Interp 60→120")
+                           : T(@"补帧不限", @"Interp Max")];
         if (pic.taa) [parts addObject:T(@"边缘平滑", @"smooth edges")];
         _profileNote.text = [NSString stringWithFormat:T(@"自定义：%@。在“进阶”里修改。", @"Custom: %@. Change it under Advanced."),
                              [parts componentsJoinedByString:@" · "]];

@@ -35,9 +35,10 @@ typedef struct {
     int present_60;      /* Custom only, from the old custom layer's 60 fps cap: the display paces 60 (DM_PRESENT_HZ=60),
                             as it did before the profiles, instead of the uncapped path; any frame-rate change clears it
                             (after PR #2287) */
+    int mfx_interp;      /* MetalFX frame interpolation on 120 Hz ProMotion: 0=off, 40=interp40, 60=interp60, 120=interpmax */
 } pp_picture;
 
-#define PP_ENV_MAX 14
+#define PP_ENV_MAX 16
 typedef struct { const char *name, *value; } pp_var;   /* value NULL: leave the variable as it is */
 typedef struct { pp_var v[PP_ENV_MAX]; int n; } pp_env;
 
@@ -49,6 +50,7 @@ int pp_scene_parse(const char *s, unsigned *w);       /* "" → 0 (automatic); t
 const char *pp_scene_key(unsigned w);                 /* the stored form: "" for 0 (or a width not listed), else "<w>x<h>" */
 
 int pp_profile_picture(pp_profile p, pp_picture *out);  /* the fixed values; 0 for PP_CUSTOM (out untouched) */
+int pp_profile_picture_for(pp_profile p, pp_game g, pp_picture *out);  /* game-aware fixed values (NS2 Zelda tuned); 0 for PP_CUSTOM */
 /* The widest scene the game takes in the picture's mode: docked 1920; handheld 1280 (the canvas) for Breath of the Wild,
    1600 for Tears of the Kingdom (its scene is scaled by the canvas; above 1600x900 it needs heaps the phone has not). */
 unsigned pp_scene_limit(const pp_picture *p, pp_game g);

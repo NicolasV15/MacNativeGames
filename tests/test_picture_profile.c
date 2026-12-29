@@ -19,19 +19,20 @@ static void want(const pp_env *e, const char *name, const char *value, const cha
 
 static void profiles_are_the_spec_values(void) {
     pp_picture q, d, e, c;
+    CHECK(PP_ENV_MAX >= 16, "PP_ENV_MAX has headroom (%d)", PP_ENV_MAX);
     CHECK(pp_profile_picture(PP_QUALITY, &q) && q.mode == PP_DOCKED && q.scene_w == 1600 && q.taa && q.fps == 30 &&
-          !q.aspect_169, "Quality: docked, 1600x900, TAA, 30, fill");
+          !q.aspect_169 && !q.mfx_interp, "Quality: docked, 1600x900, TAA, 30, fill, no interp");
     /* 30, not 60 (owner 2026-11-18): on the iPad A16 docked 1600x900 + TAA ran at an unsteady 33 fps (GPU 28.6 ms);
        held at 30 it is steady and cooler. */
-    CHECK(pp_profile_picture(PP_PERFORMANCE, &d) && d.mode == PP_HANDHELD && d.scene_w == 0 && !d.taa && d.fps == 60,
-          "Performance: handheld, automatic scene, no TAA, 60");
+    CHECK(pp_profile_picture(PP_PERFORMANCE, &d) && d.mode == PP_HANDHELD && d.scene_w == 0 && !d.taa && d.fps == 60 &&
+          !d.mfx_interp, "Performance: handheld, automatic scene, no TAA, 60, no interp");
     CHECK(pp_profile_picture(PP_ECONOMY, &e) && e.mode == PP_HANDHELD && e.scene_w == 640 && !e.taa && e.fps == 30 &&
-          !e.aspect_169, "Economy: handheld, 640x360, 30, fill");
+          !e.aspect_169 && !e.mfx_interp, "Economy: handheld, 640x360, 30, fill, no interp");
     CHECK(!pp_profile_picture(PP_CUSTOM, &c), "Custom has no fixed values");
 }
 
 static void scene_held_at_canvas(void) {
-    pp_picture p = {PP_HANDHELD, 1920, 0, 60, 0, 0};
+    pp_picture p = {PP_HANDHELD, 1920, 0, 60, 0, 0, 0};
     CHECK(pp_scene_effective(&p, PP_GAME_BOTW) == 1280, "handheld 1920x1080 is held at the 1280x720 canvas");
     p.scene_w = 1600; CHECK(pp_scene_effective(&p, PP_GAME_BOTW) == 1280, "handheld 1600x900 is held at the canvas");
     p.scene_w = 0;    CHECK(pp_scene_effective(&p, PP_GAME_BOTW) == 960, "handheld automatic is 960x540");
@@ -43,7 +44,7 @@ static void scene_held_at_canvas(void) {
    render_res_publish), so its handheld scene may be 1600x900 above the 1280x720 canvas, as its old custom layer offered;
    only above 1600x900 does it need the bigger heaps the phone has not. Breath of the Wild cannot go above its canvas. */
 static void totk_handheld_scene_limit(void) {
-    pp_picture p = {PP_HANDHELD, 1600, 0, 60, 0, 0};
+    pp_picture p = {PP_HANDHELD, 1600, 0, 60, 0, 0, 0};
     CHECK(pp_scene_effective(&p, PP_GAME_TOTK) == 1600, "TotK handheld 1600x900 stays");
     CHECK(pp_scene_effective(&p, PP_GAME_BOTW) == 1280, "BotW handheld 1600x900 is held at the canvas");
     p.scene_w = 1920; CHECK(pp_scene_effective(&p, PP_GAME_TOTK) == 1600, "TotK handheld 1920x1080 is held at 1600x900");
@@ -55,7 +56,7 @@ static void totk_handheld_scene_limit(void) {
 }
 
 static void mfx_scene_acts(void) {
-    pp_picture p = {PP_HANDHELD, 1280, 0, 60, 0, 0};
+    pp_picture p = {PP_HANDHELD, 1280, 0, 60, 0, 0, 0};
     CHECK(!pp_mfx_scene_acts(&p, PP_GAME_BOTW), "a scene the canvas's size leaves the scene upscale nothing to do");
     p.scene_w = 960;  CHECK(pp_mfx_scene_acts(&p, PP_GAME_BOTW), "960x540 into the 720p canvas is upscaled");
     p.mode = PP_DOCKED; p.scene_w = 1920; CHECK(!pp_mfx_scene_acts(&p, PP_GAME_BOTW), "docked 1920x1080 is the canvas");
@@ -72,7 +73,8 @@ static void env_performance_totk(void) {
     want(&e, "TOTK_PHONE_FPS", "(unset)", w);        want(&e, "DM_PRESENT_HZ", "(unset)", w);
     want(&e, "TOTK_ASPECT", "(unset)", w);          want(&e, "TOTK_SWITCH_SIZE", "(missing)", w);
     want(&e, "TOTK_IOS_MAX_HZ", "(unset)", w);      want(&e, "TOTK_FPS_LOCK", "(unset)", w);
-    CHECK(e.n == 11, "%s: %d variables, want the 11 the runtime reads", w, e.n);
+    want(&e, "TOTK_MFX", "(unset)", w);
+    CHECK(e.n == 12, "%s: %d variables, want the 12 the runtime reads", w, e.n);
 }
 
 static void env_quality_docked(void) {
@@ -106,13 +108,13 @@ static void env_economy_screen_mfx(void) {
 }
 
 static void handheld_scene_above_canvas_env(void) {
-    pp_picture p = {PP_HANDHELD, 1920, 0, 60, 0, 0}; pp_env e;
+    pp_picture p = {PP_HANDHELD, 1920, 0, 60, 0, 0, 0}; pp_env e;
     pp_env_build(&p, PP_MFX_OFF, PP_GAME_BOTW, &e);
     want(&e, "TOTK_RENDER_RES", "1280x720", "BotW handheld 1920x1080 asked");
 }
 
 static void aspect_zelda_games(void) {
-    pp_picture p = {PP_HANDHELD, 0, 0, 60, 1, 0}; pp_env e;
+    pp_picture p = {PP_HANDHELD, 0, 0, 60, 1, 0, 0}; pp_env e;
     pp_env_build(&p, PP_MFX_OFF, PP_GAME_TOTK, &e); want(&e, "TOTK_ASPECT", "0", "TotK 16:9");
     pp_env_build(&p, PP_MFX_OFF, PP_GAME_BOTW, &e); want(&e, "TOTK_ASPECT", "0", "BotW 16:9");
     pp_env_build(&p, PP_MFX_OFF, PP_GAME_TK2, &e);  want(&e, "TOTK_ASPECT", "0", "TK2 16:9");
@@ -153,9 +155,9 @@ static void migrate_case(const char *what, pp_old old, pp_game g, pp_picture wan
     pp_migrate(&old, g, &got, &mfx);
     CHECK(got.mode == want.mode && got.scene_w == want.scene_w && got.taa == want.taa && got.fps == want.fps &&
           got.aspect_169 == want.aspect_169 && got.present_60 == want.present_60 &&
-          mfx == want_mfx,
-          "%s: mode %d scene %u taa %d fps %d aspect %d present_60 %d mfx %d", what, got.mode, got.scene_w, got.taa,
-          got.fps, got.aspect_169, got.present_60, mfx);
+          got.mfx_interp == want.mfx_interp && mfx == want_mfx,
+          "%s: mode %d scene %u taa %d fps %d aspect %d present_60 %d interp %d mfx %d", what, got.mode, got.scene_w, got.taa,
+          got.fps, got.aspect_169, got.present_60, got.mfx_interp, mfx);
 }
 /* After PR #2287: the display's 60 Hz pace of a Custom combination brought over from the old custom layer, and nothing
    else; Tears of the Kingdom 1.0 / 1.2.1's automatic handheld scene is its own 1280x720, not 960x540. */
@@ -182,30 +184,30 @@ static void present_60_and_old_totk_scene(void) {
 
 static void migration(void) {
     migrate_case("migrate_ipad_auto_docked", (pp_old){.docked = 1}, PP_GAME_BOTW,
-                 (pp_picture){PP_DOCKED, 1600, 0, 60, 0, 0}, PP_MFX_OFF);
+                 (pp_picture){PP_DOCKED, 1600, 0, 60, 0, 0, 0}, PP_MFX_OFF);
     migrate_case("migrate_totk_custom_mfx", (pp_old){.custom_picture = 1, .picture_mode = "mfx", .render_res = "800x450", .fps_cap = "30"},
-                 PP_GAME_TOTK, (pp_picture){PP_HANDHELD, 800, 0, 30, 0, 0}, PP_MFX_SCREEN);
+                 PP_GAME_TOTK, (pp_picture){PP_HANDHELD, 800, 0, 30, 0, 0, 0}, PP_MFX_SCREEN);
     /* the old custom layer's 60 cap paced the display (DM_PRESENT_HZ=60): it stays so (after PR #2287) */
     migrate_case("migrate_totk_custom_1080", (pp_old){.custom_picture = 1, .picture_mode = "1080", .render_res = "1600x900", .fps_cap = "60"},
-                 PP_GAME_TOTK, (pp_picture){PP_DOCKED, 1600, 0, 60, 0, 1}, PP_MFX_OFF);
+                 PP_GAME_TOTK, (pp_picture){PP_DOCKED, 1600, 0, 60, 0, 1, 0}, PP_MFX_OFF);
     migrate_case("migrate_totk_custom_default_cap", (pp_old){.custom_picture = 1, .picture_mode = "720"},
-                 PP_GAME_TOTK, (pp_picture){PP_HANDHELD, 960, 0, 60, 0, 1}, PP_MFX_OFF);
+                 PP_GAME_TOTK, (pp_picture){PP_HANDHELD, 960, 0, 60, 0, 1, 0}, PP_MFX_OFF);
     migrate_case("migrate_totk_old_custom", (pp_old){.custom_picture = 1, .picture_mode = "720", .fps_cap = "60", .totk_old = 1},
-                 PP_GAME_TOTK_OLD, (pp_picture){PP_HANDHELD, 960, 0, 60, 0, 1}, PP_MFX_OFF);
+                 PP_GAME_TOTK_OLD, (pp_picture){PP_HANDHELD, 960, 0, 60, 0, 1, 0}, PP_MFX_OFF);
     migrate_case("migrate_botw_hd", (pp_old){.docked = 1, .docked_scene = "1920x1080", .phone_fps = "30"}, PP_GAME_BOTW,
-                 (pp_picture){PP_DOCKED, 1920, 0, 30, 0, 0}, PP_MFX_OFF);
+                 (pp_picture){PP_DOCKED, 1920, 0, 30, 0, 0, 0}, PP_MFX_OFF);
     migrate_case("migrate_handheld", (pp_old){.phone_fps = "60"}, PP_GAME_TOTK,
-                 (pp_picture){PP_HANDHELD, 960, 0, 60, 0, 0}, PP_MFX_OFF);
+                 (pp_picture){PP_HANDHELD, 960, 0, 60, 0, 0, 0}, PP_MFX_OFF);
     migrate_case("migrate_totk_old_handheld", (pp_old){.totk_old = 1}, PP_GAME_TOTK,
-                 (pp_picture){PP_HANDHELD, 1280, 0, 60, 0, 0}, PP_MFX_OFF);
+                 (pp_picture){PP_HANDHELD, 1280, 0, 60, 0, 0, 0}, PP_MFX_OFF);
     migrate_case("migrate_mfx_and_taa", (pp_old){.mfx_upscale = 1, .taa = 1, .aspect = "16:9"}, PP_GAME_TOTK,
-                 (pp_picture){PP_HANDHELD, 960, 1, 60, 1, 0}, PP_MFX_SCENE);
+                 (pp_picture){PP_HANDHELD, 960, 1, 60, 1, 0, 0}, PP_MFX_SCENE);
     migrate_case("migrate_botw_aspect_0", (pp_old){.aspect = "0"}, PP_GAME_BOTW,
-                 (pp_picture){PP_HANDHELD, 960, 0, 60, 1, 0}, PP_MFX_OFF);
+                 (pp_picture){PP_HANDHELD, 960, 0, 60, 1, 0, 0}, PP_MFX_OFF);
     migrate_case("migrate_botw_aspect_169", (pp_old){.aspect = "16:9"}, PP_GAME_BOTW,
-                 (pp_picture){PP_HANDHELD, 960, 0, 60, 1, 0}, PP_MFX_OFF);
+                 (pp_picture){PP_HANDHELD, 960, 0, 60, 1, 0, 0}, PP_MFX_OFF);
     migrate_case("migrate_botw_aspect_fill", (pp_old){.aspect = ""}, PP_GAME_BOTW,
-                 (pp_picture){PP_HANDHELD, 960, 0, 60, 0, 0}, PP_MFX_OFF);
+                 (pp_picture){PP_HANDHELD, 960, 0, 60, 0, 0, 0}, PP_MFX_OFF);
 }
 
 /* Animal Crossing (games/acnh/ios builds the same app, user 2026-11-20): the mode, MetalFX to the screen
@@ -245,7 +247,7 @@ static void ns2_zelda_and_promotion(void) {
     want(&e, "TOTK_OUTPUT_RES", "1280x720", "Performance, TK2");
     want(&e, "TOTK_RENDER_RES", "(missing)", "TK2 uses TOTK_OUTPUT_RES");
     want(&e, "TOTK_IOS_DRAWABLE_H", "(unset)", "TK2 720p default drawable");
-    p = (pp_picture){PP_DOCKED, 2560, 0, 120, 0, 0};
+    p = (pp_picture){PP_DOCKED, 2560, 0, 120, 0, 0, 0};
     CHECK(pp_scene_effective(&p, PP_GAME_TK2) == 2560, "TK2 docked 2560x1440");
     CHECK(pp_scene_effective(&p, PP_GAME_BW2) == 2560, "BW2 docked 2560x1440");
     pp_env_build(&p, PP_MFX_OFF, PP_GAME_BW2, &e);
@@ -253,25 +255,100 @@ static void ns2_zelda_and_promotion(void) {
     want(&e, "TOTK_IOS_DRAWABLE_H", "1440", "BW2 2K drawable height");
     want(&e, "TOTK_IOS_MAX_HZ", "120", "BW2 120 fps requests 120 Hz link");
     want(&e, "TOTK_FPS_LOCK", "(unset)", "120 fps explicitly leaves TOTK_FPS_LOCK unset");
-    p = (pp_picture){PP_DOCKED, 1920, 0, 40, 1, 0};
+    p = (pp_picture){PP_DOCKED, 1920, 0, 40, 1, 0, 0};
     pp_env_build(&p, PP_MFX_OFF, PP_GAME_TK2, &e);
     want(&e, "TOTK_OUTPUT_RES", "1920x1080", "TK2 1080p 40fps");
     want(&e, "TOTK_IOS_MAX_HZ", "120", "40 fps requests 120 Hz ProMotion");
     want(&e, "TOTK_FPS_LOCK", "40", "40 fps sets lock");
     want(&e, "TOTK_ASPECT", "0", "TK2 16:9 aspect");
-    p = (pp_picture){PP_HANDHELD, 0, 0, 40, 0, 0};
+    p = (pp_picture){PP_HANDHELD, 0, 0, 40, 0, 0, 0};
     pp_env_build(&p, PP_MFX_OFF, PP_GAME_TOTK, &e);
     want(&e, "TOTK_IOS_MAX_HZ", "120", "NS1 TotK 40 fps requests 120 Hz");
     want(&e, "TOTK_FPS_LOCK", "40", "NS1 TotK 40 fps sets lock");
     /* Switching back to 60 or 30 must explicitly emit NULL for both TOTK_IOS_MAX_HZ and TOTK_FPS_LOCK. */
-    p = (pp_picture){PP_HANDHELD, 0, 0, 60, 0, 0};
+    p = (pp_picture){PP_HANDHELD, 0, 0, 60, 0, 0, 0};
     pp_env_build(&p, PP_MFX_OFF, PP_GAME_TK2, &e);
     want(&e, "TOTK_IOS_MAX_HZ", "(unset)", "TK2 60 fps explicitly clears TOTK_IOS_MAX_HZ");
     want(&e, "TOTK_FPS_LOCK", "(unset)", "TK2 60 fps explicitly clears TOTK_FPS_LOCK");
-    p = (pp_picture){PP_HANDHELD, 0, 0, 30, 0, 0};
+    p = (pp_picture){PP_HANDHELD, 0, 0, 30, 0, 0, 0};
     pp_env_build(&p, PP_MFX_OFF, PP_GAME_TOTK, &e);
     want(&e, "TOTK_IOS_MAX_HZ", "(unset)", "TotK 30 fps explicitly clears TOTK_IOS_MAX_HZ");
     want(&e, "TOTK_FPS_LOCK", "(unset)", "TotK 30 fps explicitly clears TOTK_FPS_LOCK");
+}
+
+static void ns2_zelda_profiles(void) {
+    pp_game ns2[2] = {PP_GAME_TK2, PP_GAME_BW2};
+    for (int i = 0; i < 2; i++) {
+        pp_picture q, d, e, c = {PP_DOCKED, 2560, 1, 120, 1, 0, 60};
+        pp_env env;
+        CHECK(pp_profile_picture_for(PP_QUALITY, ns2[i], &q) && q.mode == PP_DOCKED && q.scene_w == 1920 && q.taa &&
+              q.fps == 60 && !q.aspect_169 && !q.mfx_interp, "NS2 Quality: docked 1920x1080 TAA 60fps");
+        pp_env_build(&q, PP_MFX_OFF, ns2[i], &env);
+        want(&env, "TOTK_OPERATION_MODE", "docked", "NS2 Quality");
+        want(&env, "TOTK_OUTPUT_RES", "1920x1080", "NS2 Quality");
+        want(&env, "TOTK_IOS_DRAWABLE_H", "1080", "NS2 Quality");
+        want(&env, "TOTK_TAA", "1", "NS2 Quality");
+        want(&env, "TOTK_PHONE_FPS", "(unset)", "NS2 Quality 60fps");
+
+        CHECK(pp_profile_picture_for(PP_PERFORMANCE, ns2[i], &d) && d.mode == PP_HANDHELD && d.scene_w == 1280 &&
+              !d.taa && d.fps == 60 && !d.mfx_interp, "NS2 Performance: handheld 1280x720 60fps");
+        pp_env_build(&d, PP_MFX_OFF, ns2[i], &env);
+        want(&env, "TOTK_OPERATION_MODE", "handheld", "NS2 Performance");
+        want(&env, "TOTK_OUTPUT_RES", "1280x720", "NS2 Performance");
+        want(&env, "TOTK_TAA", "0", "NS2 Performance");
+        want(&env, "TOTK_PHONE_FPS", "(unset)", "NS2 Performance 60fps");
+
+        CHECK(pp_profile_picture_for(PP_ECONOMY, ns2[i], &e) && e.mode == PP_HANDHELD && e.scene_w == 960 &&
+              !e.taa && e.fps == 30 && !e.mfx_interp, "NS2 Economy: handheld 960x540 30fps");
+        pp_env_build(&e, PP_MFX_OFF, ns2[i], &env);
+        want(&env, "TOTK_OPERATION_MODE", "handheld", "NS2 Economy");
+        want(&env, "TOTK_OUTPUT_RES", "960x540", "NS2 Economy");
+        want(&env, "TOTK_PHONE_FPS", "30", "NS2 Economy 30fps");
+
+        CHECK(!pp_profile_picture_for(PP_CUSTOM, ns2[i], &c) && c.scene_w == 2560 && c.mfx_interp == 60,
+              "NS2 Custom returns 0 and leaves out untouched");
+    }
+    /* NS1 and ports keep original profile values through pp_profile_picture_for. */
+    pp_picture ns1_q, port_q;
+    CHECK(pp_profile_picture_for(PP_QUALITY, PP_GAME_TOTK, &ns1_q) && ns1_q.scene_w == 1600 && ns1_q.fps == 30,
+          "NS1 TotK Quality unchanged");
+    CHECK(pp_profile_picture_for(PP_QUALITY, PP_GAME_ACNH, &port_q) && port_q.scene_w == 1600 && port_q.fps == 30,
+          "SHELL_PORT Quality unchanged");
+}
+
+static void mfx_interpolation_env(void) {
+    pp_picture p; pp_env e;
+    p = (pp_picture){PP_HANDHELD, 0, 0, 60, 0, 0, 40};
+    pp_env_build(&p, PP_MFX_OFF, PP_GAME_TOTK, &e);
+    want(&e, "TOTK_MFX", "interp40", "NS1 interp40");
+    want(&e, "TOTK_IOS_MAX_HZ", "120", "NS1 interp40 forces 120 Hz");
+
+    p = (pp_picture){PP_DOCKED, 1920, 1, 60, 0, 0, 60};
+    pp_env_build(&p, PP_MFX_SCREEN, PP_GAME_TK2, &e);
+    want(&e, "TOTK_MFX", "interp60", "TK2 interp60");
+    want(&e, "TOTK_IOS_MAX_HZ", "120", "TK2 interp60 forces 120 Hz");
+
+    p = (pp_picture){PP_DOCKED, 2560, 0, 40, 0, 0, 120};
+    pp_env_build(&p, PP_MFX_OFF, PP_GAME_BW2, &e);
+    want(&e, "TOTK_MFX", "interpmax", "BW2 interpmax");
+    want(&e, "TOTK_IOS_MAX_HZ", "120", "BW2 interpmax forces 120 Hz");
+    want(&e, "TOTK_FPS_LOCK", "(unset)", "interpmax clears 40 fps lock");
+
+    p = (pp_picture){PP_HANDHELD, 640, 0, 30, 0, 0, 40};
+    pp_env_build(&p, PP_MFX_OFF, PP_GAME_BOTW, &e);
+    want(&e, "TOTK_MFX", "interp40", "BotW interp40 from 30 fps");
+    want(&e, "TOTK_IOS_MAX_HZ", "120", "BotW interp40 forces 120 Hz");
+    want(&e, "TOTK_PHONE_FPS", "(unset)", "interp40 suppresses 30 fps hold");
+
+    p = (pp_picture){PP_HANDHELD, 0, 0, 60, 0, 0, 99};
+    pp_env_build(&p, PP_MFX_OFF, PP_GAME_TOTK, &e);
+    want(&e, "TOTK_MFX", "(unset)", "invalid mfx_interp falls back to unset");
+    want(&e, "TOTK_IOS_MAX_HZ", "(unset)", "invalid mfx_interp does not force 120 Hz");
+
+    p = (pp_picture){PP_DOCKED, 0, 0, 60, 0, 0, 60};
+    pp_env_build(&p, PP_MFX_OFF, PP_GAME_ACNH, &e);
+    want(&e, "TOTK_MFX", "(missing)", "SHELL_PORT does not emit TOTK_MFX");
+    want(&e, "TOTK_IOS_MAX_HZ", "(missing)", "SHELL_PORT does not emit TOTK_IOS_MAX_HZ");
 }
 
 int main(int argc, char **argv) {
@@ -297,6 +374,8 @@ int main(int argc, char **argv) {
     present_60_and_old_totk_scene();
     acnh();
     ns2_zelda_and_promotion();
+    ns2_zelda_profiles();
+    mfx_interpolation_env();
     if (failures) return 1;
     puts("picture profiles ok");
     return 0;

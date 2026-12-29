@@ -11,8 +11,8 @@ pp_picture totk_current_picture(pp_profile *profile, pp_metalfx *mfx) {
     pp_profile_parse([d stringForKey:@"TOTK_PICTURE_PROFILE"].UTF8String, &p);
     pp_metalfx_parse([d stringForKey:@"TOTK_METALFX"].UTF8String, &m);
     pp_picture pic;
-    pp_profile_picture(PP_PERFORMANCE, &pic);
-    if (p != PP_CUSTOM) pp_profile_picture(p, &pic);
+    pp_profile_picture_for(PP_PERFORMANCE, PP_THIS_GAME, &pic);
+    if (p != PP_CUSTOM) pp_profile_picture_for(p, PP_THIS_GAME, &pic);
     else if (totk_has_custom_picture()) {
         pic.mode = [[d stringForKey:@"TOTK_CUSTOM_MODE"] isEqualToString:@"docked"] ? PP_DOCKED : PP_HANDHELD;
         unsigned w = 0;
@@ -22,6 +22,8 @@ pp_picture totk_current_picture(pp_profile *profile, pp_metalfx *mfx) {
         pic.fps = [cfps isEqualToString:@"30"] ? 30 : [cfps isEqualToString:@"40"] ? 40 : [cfps isEqualToString:@"120"] ? 120 : 60;
         pic.aspect_169 = [[d stringForKey:@"TOTK_CUSTOM_ASPECT"] isEqualToString:@"0"];
         pic.present_60 = [d boolForKey:@"TOTK_CUSTOM_PRESENT_60"];
+        NSString *cmfx = [d stringForKey:@"TOTK_CUSTOM_MFX_INTERP"];
+        pic.mfx_interp = [cmfx isEqualToString:@"40"] ? 40 : [cmfx isEqualToString:@"60"] ? 60 : [cmfx isEqualToString:@"120"] ? 120 : 0;
     }
     if (profile) *profile = p;
     if (mfx) *mfx = m;
@@ -39,6 +41,7 @@ void totk_save_custom_picture(const pp_picture *p) {
     [d setObject:(p->fps == 30 ? @"30" : p->fps == 40 ? @"40" : p->fps == 120 ? @"120" : @"60") forKey:@"TOTK_CUSTOM_FPS"];
     [d setObject:p->aspect_169 ? @"0" : @"" forKey:@"TOTK_CUSTOM_ASPECT"];
     [d setBool:p->present_60 != 0 forKey:@"TOTK_CUSTOM_PRESENT_60"];
+    [d setObject:(p->mfx_interp == 40 ? @"40" : p->mfx_interp == 60 ? @"60" : p->mfx_interp == 120 ? @"120" : @"0") forKey:@"TOTK_CUSTOM_MFX_INTERP"];
     totk_choose_profile(PP_CUSTOM);
 }
 

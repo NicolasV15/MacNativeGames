@@ -8,7 +8,7 @@ cache, compiles device metallibs, and pushes one pack in the startup-seed format
 checks and merges the pack on its next start (totk_fill_import) and warms the new variants in the background.
 --from-cache <Mac cache> --seed <the IPA's seed> packs what the Mac's own cache (the game played on the Mac) has and the
 IPA lacks, already translated, so the device has them before it misses them.
-usage: fill_shaders.py --tree <work tree> --device <id> [--bundle-id <id>] [--game totk|botw] [--requests <dir>] [--with-done] [--no-push] [--update-list]
+usage: fill_shaders.py --tree <work tree> --device <id> [--bundle-id <id>] [--game totk|botw|tk2|bw2] [--requests <dir>] [--with-done] [--no-push] [--update-list]
        fill_shaders.py --tree <work tree> --from-cache <Mac cache rt-folder> [--seed <dir>] [--game botw] --no-push"""
 import argparse, concurrent.futures, hashlib, json, os, platform, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
@@ -18,7 +18,23 @@ from compile_seed import METAL_FLAGS, metal_flags, target_flags
 TOTK = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(TOTK/'scripts'))
 from shader_list import ShaderList   # noqa: E402
-SHADER_LISTS = {'totk': TOTK/'assets/shader_list.tsv', 'botw': TOTK.parent/'botw/assets/shader_list.tsv'}   # one per game
+SHADER_LISTS = {
+    'totk': TOTK/'assets/shader_list.tsv',
+    'botw': TOTK.parent/'botw/assets/shader_list.tsv',
+    'tk2': TOTK.parent/'totk2/assets/shader_list.tsv',
+    'bw2': TOTK.parent/'botw2/assets/shader_list.tsv',
+}   # one per game
+
+
+def game_for_bundle_id(bundle_id):
+    """Infer the shader list game key from the iOS app bundle identifier."""
+    if '.totk2' in bundle_id:
+        return 'tk2'
+    if '.botw2' in bundle_id:
+        return 'bw2'
+    if '.botw' in bundle_id:
+        return 'botw'
+    return 'totk'
 CONTRIBUTION = Path(os.environ.get('MNG_CONTRIB_FOLDER') or TOTK.parent.parent/'shader-list-contribution')
 CONTRIBUTION_HEADER = (
     '# Shaders and render pipelines this Mac and its iPhones / iPads met that the shared shader list does not have yet\n'
@@ -171,7 +187,7 @@ def main():
     ap.add_argument('--bundle-id', default=os.environ.get('TOTK_BUNDLE_ID', 'org.macnativegames.totk'),
                     help='the app on the device (install_device.py installs it as <IPA bundle id>.<team>)')
     ap.add_argument('--game', choices=sorted(SHADER_LISTS), help="whose shared shader list decides which variants are new "
-                    "(default: botw for a bundle id with .botw, else totk)")
+                    "(default: .totk2 -> tk2, .botw2 -> bw2, .botw -> botw, else totk)")
     ap.add_argument('--from-cache', type=Path, metavar='DIR', help="pack the variants of this Mac cache folder (rt-<chain>, "
                     "e.g. ~/Library/Application Support/MacNativeGames/BotW/shader-cache/rt-...) instead of device requests")
     ap.add_argument('--seed', type=Path, metavar='DIR', help='--from-cache: leave out the variants this seed has (the IPA\'s: '
@@ -187,7 +203,7 @@ def main():
     if not args.requests and not args.device and not args.from_cache: raise RuntimeError('give --device (or TOTK_IOS_DEVICE), --requests or --from-cache')
     if not args.no_push and not args.device: raise RuntimeError('pushing needs --device (or TOTK_IOS_DEVICE); use --no-push')
     tree = args.tree.resolve(); ch = chain(); env = xcode_env()
-    shader_list = SHADER_LISTS[args.game or ('botw' if '.botw' in args.bundle_id else 'totk')]
+    shader_list = SHADER_LISTS[args.game or game_for_bundle_id(args.bundle_id)]
     if args.from_cache: return pack_from_cache(args, tree, ch, env)
     out = tree/f'build/shader-cache/rt-{ch}'; out.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix='totk-shader-fill-'))

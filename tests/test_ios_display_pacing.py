@@ -62,6 +62,34 @@ class IosDisplayPacingTests(unittest.TestCase):
         self.assertIn('if (env.v[i].value) setenv(env.v[i].name, env.v[i].value, 1);', zelda)
         self.assertIn('else unsetenv(env.v[i].name);', zelda)
 
+    def test_mfx_interp_selector_and_persistence_are_wired(self):
+        adv = (TOTK / 'ios/Sources/advanced_view.m').read_text()
+        self.assertRegex(
+            adv,
+            r'#if !SHELL_PORT\s+if \(screen_has_120hz\(\)\) \{\s+_mfxInterp = \[self segments:@\[T\(@"关", @"Off"\), @"40→80", @"60→120", T\(@"不限", @"Max"\)\] action:@selector\(mfxInterpChanged\)\];',
+        )
+        self.assertIn('static const int modes[] = {0, 40, 60, 120};', adv)
+        settings = (TOTK / 'ios/Sources/picture_settings.m').read_text()
+        self.assertIn('pp_profile_picture_for(PP_PERFORMANCE, PP_THIS_GAME, &pic);', settings)
+        self.assertIn('pp_profile_picture_for(p, PP_THIS_GAME, &pic);', settings)
+        self.assertEqual(settings.count('TOTK_CUSTOM_MFX_INTERP'), 2)
+
+    def test_ns2_zelda_profile_notes_and_advanced_descriptions_reflect_ns2(self):
+        start = (TOTK / 'ios/Sources/start_screen.m').read_text()
+        show = start[start.index('- (void)showProfile {'):start.index('- (void)resolutionChanged:')]
+        ns2_block = show[show.index('#if defined(GAME_TOTK2) || defined(GAME_BOTW2)'):]
+        ns2_block = ns2_block[:ns2_block.index('#endif')]
+        self.assertIn('1920×1080', ns2_block)
+        self.assertIn('2560×1440', ns2_block)
+        self.assertIn('1280×720', ns2_block)
+        self.assertIn('960×540', ns2_block)
+        self.assertNotIn('1600×900', ns2_block)
+
+        adv = (TOTK / 'ios/Sources/advanced_view.m').read_text()
+        self.assertIn('#if defined(GAME_TOTK2) || defined(GAME_BOTW2)', adv)
+        self.assertIn('up to 2560×1440 docked', adv)
+        self.assertIn('#elif defined(GAME_TOTK2) || defined(GAME_BOTW2)', adv)
+
 
 if __name__ == '__main__':
     unittest.main()

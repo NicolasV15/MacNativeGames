@@ -940,5 +940,43 @@ int main(void) {
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
 
+class Track0ToolingMappings(unittest.TestCase):
+    """Track 0-A: newer Apple GPU product mappings (M3/M5/A19) and NS2 Zelda fill_shaders support."""
+
+    def test_device_pipelines_gpu_mappings_cover_m3_m5_and_a19(self):
+        import device_pipelines
+        gpus = device_pipelines.GPU_BY_PRODUCT
+        for i in range(3, 7):
+            self.assertEqual(gpus.get(f'iPad15,{i}'), 'applegpu_g15g')
+        for i in range(1, 5):
+            self.assertEqual(gpus.get(f'iPad17,{i}'), 'applegpu_g17g')
+            self.assertEqual(gpus.get(f'iPhone18,{i}'), 'applegpu_g18p')
+        # Existing adjacent product IDs remain intact.
+        self.assertEqual(gpus.get('iPad15,7'), 'applegpu_g15p')
+        self.assertEqual(gpus.get('iPad15,8'), 'applegpu_g15p')
+        self.assertEqual(gpus.get('iPad16,3'), 'applegpu_g16g')
+
+    def test_fill_shaders_lists_and_bundle_id_detection_cover_ns2_zelda(self):
+        import fill_shaders
+        repo = TOOLS.parents[3]
+        self.assertEqual(fill_shaders.SHADER_LISTS['tk2'].resolve(), (repo / 'games/totk2/assets/shader_list.tsv').resolve())
+        self.assertEqual(fill_shaders.SHADER_LISTS['bw2'].resolve(), (repo / 'games/botw2/assets/shader_list.tsv').resolve())
+        self.assertTrue(fill_shaders.SHADER_LISTS['tk2'].is_file())
+        self.assertTrue(fill_shaders.SHADER_LISTS['bw2'].is_file())
+        cases = [
+            ('org.macnativegames.totk2', 'tk2'),
+            ('org.macnativegames.totk2.TEAM123', 'tk2'),
+            ('org.macnativegames.botw2', 'bw2'),
+            ('org.macnativegames.botw2.TEAM123', 'bw2'),
+            ('org.macnativegames.botw', 'botw'),
+            ('org.macnativegames.botw.TEAM123', 'botw'),
+            ('org.macnativegames.totk', 'totk'),
+            ('org.macnativegames.totk.TEAM123', 'totk'),
+        ]
+        for bundle_id, want in cases:
+            with self.subTest(bundle_id=bundle_id):
+                self.assertEqual(fill_shaders.game_for_bundle_id(bundle_id), want)
+
+
 if __name__ == '__main__':
     unittest.main()

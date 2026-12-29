@@ -11,10 +11,19 @@ static const struct { const char *size; unsigned width; } SCENES[] = {
 /* The profiles (user 2026-11-17): Quality the sharpest, docked; Performance the default, handheld at the game's own
    phone scene; Economy the coolest. */
 static const pp_picture PROFILES[] = {
-    [PP_QUALITY]     = {PP_DOCKED,   1600, 1, 30, 0, 0},   /* 30: steady where 1600x900 + TAA cannot hold 60 (iPad A16: 33) */
-    [PP_PERFORMANCE] = {PP_HANDHELD, 0,    0, 60, 0, 0},
-    [PP_ECONOMY]     = {PP_HANDHELD, 640,  0, 30, 0, 0},
+    [PP_QUALITY]     = {PP_DOCKED,   1600, 1, 30, 0, 0, 0},   /* 30: steady where 1600x900 + TAA cannot hold 60 (iPad A16: 33) */
+    [PP_PERFORMANCE] = {PP_HANDHELD, 0,    0, 60, 0, 0, 0},
+    [PP_ECONOMY]     = {PP_HANDHELD, 640,  0, 30, 0, 0, 0},
 };
+
+/* NS2 Zelda (TotK / BotW Switch 2 Edition) profiles: higher output resolutions and 60 fps Quality target. */
+static const pp_picture NS2_PROFILES[] = {
+    [PP_QUALITY]     = {PP_DOCKED,   1920, 1, 60, 0, 0, 0},   /* Docked 1920x1080, TAA, 60 fps */
+    [PP_PERFORMANCE] = {PP_HANDHELD, 1280, 0, 60, 0, 0, 0},   /* Handheld 1280x720, 60 fps */
+    [PP_ECONOMY]     = {PP_HANDHELD, 960,  0, 30, 0, 0, 0},   /* Handheld 960x540, 30 fps */
+};
+
+static int is_ns2_zelda(pp_game g) { return g == PP_GAME_TK2 || g == PP_GAME_BW2; }
 
 static int parse_key(const char *s, const char *const *keys, int n) {
     if (s) for (int i = 0; i < n; i++) if (!strcmp(s, keys[i])) return i;
@@ -47,10 +56,14 @@ const char *pp_scene_key(unsigned w) {
     return "";
 }
 
-int pp_profile_picture(pp_profile p, pp_picture *out) {
-    if (p == PP_CUSTOM) return 0;
-    *out = PROFILES[p];
+int pp_profile_picture_for(pp_profile p, pp_game g, pp_picture *out) {
+    if ((unsigned)p >= (unsigned)PP_CUSTOM) return 0;
+    *out = is_ns2_zelda(g) ? NS2_PROFILES[p] : PROFILES[p];
     return 1;
+}
+
+int pp_profile_picture(pp_profile p, pp_picture *out) {
+    return pp_profile_picture_for(p, PP_GAME_TOTK, out);
 }
 
 /* The canvas: handheld 1280x720, docked 1920x1080. Breath of the Wild cannot make its heaps above it
@@ -58,7 +71,6 @@ int pp_profile_picture(pp_profile p, pp_picture *out) {
    render_res_publish) and runs a handheld scene up to 1600x900, as its old custom layer offered (final review 2026-11-18). */
 static unsigned canvas_w(const pp_picture *p) { return p->mode == PP_DOCKED ? 1920 : 1280; }
 static int is_totk(pp_game g) { return g == PP_GAME_TOTK || g == PP_GAME_TOTK_OLD; }   /* every Switch 1 Tears of the Kingdom version */
-static int is_ns2_zelda(pp_game g) { return g == PP_GAME_TK2 || g == PP_GAME_BW2; }
 static int has_aspect_toggle(pp_game g) { return is_totk(g) || g == PP_GAME_BOTW || is_ns2_zelda(g); }
 unsigned pp_scene_limit(const pp_picture *p, pp_game g) {
     if (g == PP_GAME_ACNH || g == PP_GAME_ODYSSEY) return canvas_w(p);   /* the game draws its own scene: no size to choose */
@@ -107,19 +119,23 @@ void pp_env_build(const pp_picture *p, pp_metalfx m, pp_game g, pp_env *out) {
         put(out, "TOTK_IOS_DRAWABLE_H", m == PP_MFX_SCREEN ? "0" : p->mode == PP_DOCKED ? "1080" : NULL);
         put(out, "TOTK_RENDER_RES", scene);
     }
+    const char *mfx_interp = p->mfx_interp == 40 ? "interp40"
+                           : p->mfx_interp == 60 ? "interp60"
+                           : p->mfx_interp == 120 ? "interpmax" : NULL;
     put(out, "TOTK_MFX_UPSCALE", m == PP_MFX_OFF ? "0" : "1");
     put(out, "TOTK_MFX_OUTPUT", m == PP_MFX_SCREEN ? "1" : "0");
     put(out, "TOTK_TAA", p->taa ? "1" : "0");
-    put(out, "TOTK_PHONE_FPS", p->fps == 30 ? "30" : NULL);
-    put(out, "DM_PRESENT_HZ", p->fps == 60 && p->present_60 ? "60" : NULL);
+    put(out, "TOTK_PHONE_FPS", !mfx_interp && p->fps == 30 ? "30" : NULL);
+    put(out, "DM_PRESENT_HZ", !mfx_interp && p->fps == 60 && p->present_60 ? "60" : NULL);
     put(out, "TOTK_ASPECT", has_aspect_toggle(g) && p->aspect_169 ? "0" : NULL);
-    put(out, "TOTK_IOS_MAX_HZ", (p->fps == 40 || p->fps == 120) ? "120" : NULL);
-    put(out, "TOTK_FPS_LOCK", p->fps == 40 ? "40" : NULL);
+    put(out, "TOTK_IOS_MAX_HZ", (p->fps == 40 || p->fps == 120 || mfx_interp != NULL) ? "120" : NULL);
+    put(out, "TOTK_FPS_LOCK", !mfx_interp && p->fps == 40 ? "40" : NULL);
+    put(out, "TOTK_MFX", mfx_interp);
 }
 
 static int is(const char *s, const char *v) { return s && !strcmp(s, v); }
 void pp_migrate(const pp_old *old, pp_game g, pp_picture *custom, pp_metalfx *mfx) {
-    pp_picture p = {PP_HANDHELD, 0, old->taa != 0, 60, 0, 0};
+    pp_picture p = {PP_HANDHELD, 0, old->taa != 0, 60, 0, 0, 0};
     *mfx = old->mfx_upscale ? PP_MFX_SCENE : PP_MFX_OFF;
     if (is_totk(g) && old->custom_picture) {   /* the custom layer replaced the presets */
         p.mode = is(old->picture_mode, "1080") ? PP_DOCKED : PP_HANDHELD;

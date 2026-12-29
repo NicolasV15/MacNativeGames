@@ -59,14 +59,17 @@ GPU_BY_PRODUCT = {
     **{f'iPhone15,{i}': 'applegpu_g15p' for i in range(2, 6)},                          # iPhone 14 Pro, 15 (A16)
     'iPhone16,1': 'applegpu_g16p', 'iPhone16,2': 'applegpu_g16p',                         # iPhone 15 Pro (A17 Pro)
     **{f'iPhone17,{i}': 'applegpu_g17p' for i in range(1, 6)},                          # iPhone 16 (A18)
+    **{f'iPhone18,{i}': 'applegpu_g18p' for i in range(1, 5)},                          # iPhone 17 / Pro / Air (A19)
     'iPad13,1': 'applegpu_g13p', 'iPad13,2': 'applegpu_g13p',                             # iPad Air 4 (A14)
     'iPad13,18': 'applegpu_g13p', 'iPad13,19': 'applegpu_g13p',                           # iPad 10 (A14)
     **{f'iPad13,{i}': 'applegpu_g13g' for i in (4, 5, 6, 7, 8, 9, 10, 11, 16, 17)},     # iPad Pro / Air (M1)
     'iPad14,1': 'applegpu_g14p', 'iPad14,2': 'applegpu_g14p',                             # iPad mini 6 (A15)
     **{f'iPad14,{i}': 'applegpu_g14g' for i in (3, 4, 5, 6, 8, 9, 10, 11)},             # iPad Pro / Air (M2)
+    **{f'iPad15,{i}': 'applegpu_g15g' for i in (3, 4, 5, 6)},                           # iPad Air (M3)
     'iPad15,7': 'applegpu_g15p', 'iPad15,8': 'applegpu_g15p',                             # iPad (A16)
     'iPad16,1': 'applegpu_g16p', 'iPad16,2': 'applegpu_g16p',                             # iPad mini 7 (A17 Pro)
     **{f'iPad16,{i}': 'applegpu_g16g' for i in (3, 4, 5, 6)},                           # iPad Pro (M4)
+    **{f'iPad17,{i}': 'applegpu_g17g' for i in (1, 2, 3, 4)},                           # iPad Pro (M5)
 }
 
 
