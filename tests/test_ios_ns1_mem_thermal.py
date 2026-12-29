@@ -121,6 +121,9 @@ class IosNs1MemThermalSourceTests(unittest.TestCase):
 
         tick = function_body(self.hle_nvn, 'static void thermal_guard_tick(uint64_t now) {')
         self.assertIn('dm_thermal_now()', tick)
+        self.assertIn('THERMAL_SAMPLE_NS', tick)
+        self.assertIn('pthread_mutex_lock(&g_thermal_mu);', tick)
+        self.assertIn('pthread_mutex_unlock(&g_thermal_mu);', tick)
         self.assertIn('[thermal] state', tick)
         self.assertIn('[thermal] recovered', tick)
 

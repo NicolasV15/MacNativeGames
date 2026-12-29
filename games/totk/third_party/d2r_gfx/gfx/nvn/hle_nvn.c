@@ -3596,17 +3596,34 @@ static int apply_thermal_ceiling(int base_fps, int therm_fps) {
     return base_fps;
 }
 static thermal_guard_state g_thermal_guard = {-1, 0, 0, 0};
+static pthread_mutex_t g_thermal_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint64_t g_thermal_last_sample_ns = 0;
 static _Atomic int g_thermal_cap = 0;
+#define THERMAL_SAMPLE_NS (500000000ull)
 static void thermal_guard_tick(uint64_t now) {
     if (!thermal_guard_enabled()) { atomic_store(&g_thermal_cap, 0); return; }
+    uint64_t prev_sample = atomic_load_explicit(&g_thermal_last_sample_ns, memory_order_relaxed);
+    if (prev_sample && now >= prev_sample && now - prev_sample < THERMAL_SAMPLE_NS) return;
+    pthread_mutex_lock(&g_thermal_mu);
+    prev_sample = atomic_load_explicit(&g_thermal_last_sample_ns, memory_order_relaxed);
+    if (prev_sample && now >= prev_sample && now - prev_sample < THERMAL_SAMPLE_NS) {
+        pthread_mutex_unlock(&g_thermal_mu);
+        return;
+    }
+    atomic_store_explicit(&g_thermal_last_sample_ns, now ? now : 1ull, memory_order_relaxed);
     int state = dm_thermal_now();
-    if (state < 0) { atomic_store(&g_thermal_cap, 0); return; }
+    if (state < 0) {
+        atomic_store(&g_thermal_cap, 0);
+        pthread_mutex_unlock(&g_thermal_mu);
+        return;
+    }
     int hz = g_paced_hz > 0 ? g_paced_hz : mtl_display_hz();
     int prev_state = g_thermal_guard.last_state;
     int recovered = 0;
     int cap = thermal_guard_step(&g_thermal_guard, state, now, hz, &recovered);
     g_thermal_guard.last_state = state;
     atomic_store(&g_thermal_cap, cap);
+    pthread_mutex_unlock(&g_thermal_mu);
     if (prev_state >= 0 && state != prev_state) {
         LOG("[thermal] state %s(%d) -> %s(%d): ceiling %d fps (display %d Hz)",
             thermal_state_name(prev_state), prev_state, thermal_state_name(state), state, cap, hz);
