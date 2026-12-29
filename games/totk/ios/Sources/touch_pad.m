@@ -6,6 +6,19 @@
 #include <stdlib.h>
 #include "runtime.h"
 #include "settings_map.h"
+#if !SHELL_PORT
+int nvn_fps_lock(void);
+void nvn_fps_lock_set(int fps);
+int front_display_link_hz(void);
+
+static int touch_current_fps(void) {
+    if (runtime_phone_fps() == 30) return 30;
+    int lock = nvn_fps_lock();
+    if (lock > 0) return lock;
+    int link = front_display_link_hz();
+    return link > 60 ? link : 60;
+}
+#endif
 
 /* Layout inside the safe area (clear of the iPhone's notch, rounded corners and home indicator), like a Switch
    controller: ZL/L and R/ZR along the top with − and + between them, and two columns mirroring each other: on the left
@@ -167,12 +180,29 @@ static const CGFloat kPressedAlpha = .7, kPressedScale = .9;   // a held button:
 #endif
 }
 - (void)switchFrameRate {
-    int fps = totk_frame_button_target(runtime_phone_fps() == 30);
-    runtime_phone_fps_set(fps);
+#if !SHELL_PORT
+    int link = front_display_link_hz();
+    int cur = touch_current_fps();
+    int fps = link >= 120
+        ? (cur == 30 ? 40 : cur == 40 ? 60 : cur == 60 ? 120 : 30)
+        : totk_frame_button_target(cur == 30);
+    if (fps == 30) {
+        nvn_fps_lock_set(0);
+        runtime_phone_fps_set(30);
+    } else if (fps == 40 || (fps == 60 && link >= 120)) {
+        runtime_phone_fps_set(60);
+        nvn_fps_lock_set(fps);
+    } else {
+        nvn_fps_lock_set(0);
+        runtime_phone_fps_set(60);
+    }
 #ifdef GAME_NS2
+#if !defined(GAME_TOTK2) && !defined(GAME_BOTW2)
     [NSUserDefaults.standardUserDefaults setObject:fps == 30 ? @"30" : @"60" forKey:@"TOTK_PHONE_FPS"];
 #endif
+#endif
     [self setNeedsDisplay];
+#endif
 }
 
 - (uint64_t)buttonAt:(CGPoint)p {
@@ -262,10 +292,9 @@ static void draw_stick(CGContextRef c, CGPoint o, CGPoint p, CGFloat r) {
     CGPoint f = self.fpsButton; CGRect box = CGRectMake(f.x - kFpsButtonSize / 2, f.y - kFpsButtonSize / 2, kFpsButtonSize, kFpsButtonSize);
     UIBezierPath *key = [UIBezierPath bezierPathWithRoundedRect:box cornerRadius:8];
     CGContextSetFillColorWithColor(c, fill); [key fill]; [key stroke];
-    /* The runtime only knows "held at 30" or not, so the label shows that state: after a tap that lifts the pane's cap
-       it agrees with the pacing instead of repeating the stale pane value. */
-    NSString *rate = runtime_phone_fps() == 30 ? @"30" : @"60";
-    NSDictionary *small = @{NSFontAttributeName: [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightSemibold], NSForegroundColorAttributeName: ink};
+    int curFps = touch_current_fps();
+    NSString *rate = [NSString stringWithFormat:@"%d", curFps];
+    NSDictionary *small = @{NSFontAttributeName: [UIFont monospacedDigitSystemFontOfSize:(curFps >= 100 ? 11 : 13) weight:UIFontWeightSemibold], NSForegroundColorAttributeName: ink};
     CGSize z = [rate sizeWithAttributes:small]; [rate drawAtPoint:CGPointMake(f.x - z.width / 2, f.y - z.height / 2) withAttributes:small];
 #endif
 }

@@ -370,7 +370,7 @@ static void pool_mark_addressed(const pool_t *p) {
 NVN(nvnMemoryPoolGetBufferAddress, NVNbufferAddress, const NVNmemoryPool *p) {
     const pool_t *o=(const void *)p;
     totk_vpool_note_taken(o);   // the address of a virtual pool's own storage: it cannot move to the physical pool's any more
-#if defined(GAME_OOT)   // Ocarina of Time only for now: the other games keep every addressed pool in the table until each is checked
+#if defined(GAME_OOT) || (TARGET_OS_IPHONE && defined(GAME_TOTK_RT))
     if((o->flags&(NVN_MEMORY_POOL_FLAGS_SHADER_CODE|NVN_MEMORY_POOL_FLAGS_VIRTUAL))==NVN_MEMORY_POOL_FLAGS_SHADER_CODE)mtl_pool_code_address(o->mem,o->size);
     else
 #endif
@@ -3502,12 +3502,24 @@ void runtime_phone_fps_set(int fps) { atomic_store(&g_phone_hold30, fps == 30); 
    or the phone's 30 fps hold still wins; so do the interpolation modes that hold the game (30+30, 40+40, 50+50), which the
    panel never leaves on together with a lock. */
 #include "totk_fps_limit.h"
-static _Atomic int g_fps_lock;
+static _Atomic int g_fps_lock = -1;
+static int fps_lock_now(void) {
+    int v = atomic_load(&g_fps_lock);
+    if (v < 0) {
+        const char *e = getenv("TOTK_FPS_LOCK");
+        int parsed = e && *e ? atoi(e) : 0;
+        v = totk_fps_limit_valid(parsed) ? parsed : 0;
+        int expected = -1;
+        if (!atomic_compare_exchange_strong(&g_fps_lock, &expected, v)) v = expected;
+        else if (v) LOG("[nvn] 锁帧：%d 帧 (TOTK_FPS_LOCK)", v);
+    }
+    return v;
+}
 void nvn_fps_lock_set(int fps) {
     if (!totk_fps_limit_valid(fps)) return;
     if (atomic_exchange(&g_fps_lock, fps) != fps) { if (fps) LOG("[nvn] 锁帧：%d 帧", fps); else LOG("[nvn] 锁帧：关"); }
 }
-int nvn_fps_lock(void) { return atomic_load(&g_fps_lock); }
+int nvn_fps_lock(void) { return fps_lock_now(); }
 /* The rate the game is held at now (0: not held): a cutscene's own rate first (runtime_cutscene_fps), then 30 for a movie or
    the phone's hold, then 30 / 40 / 50 / 60 for interpolation 30+30 / 40+40 / 50+50 / 60+60, else the frame lock. */
 static int game_hold_fps(void) {
@@ -3516,7 +3528,7 @@ static int game_hold_fps(void) {
     if (runtime_game_fps_limit() == 30 || phone_holds_30()) return 30;
     int m = mfx_hold_fps(mfx_enabled());
 #ifdef GAME_SPLR
-    int rate = m ? m : atomic_load(&g_fps_lock);
+    int rate = m ? m : fps_lock_now();
 #if !TARGET_OS_IPHONE
     /* Keep the physical refresh rate for present_ticks. A 120 Hz screen
        needs two refreshes per game frame even with TOTK_UNCAPPED=0. */
@@ -3524,7 +3536,7 @@ static int game_hold_fps(void) {
 #endif
     return rate;
 #else
-    return m ? m : atomic_load(&g_fps_lock);
+    return m ? m : fps_lock_now();
 #endif
 }
 /* The leaderboard's pacing (runtime/board_upload.h): interp is the interpolation mode as the game's held rate (1: on

@@ -240,7 +240,7 @@ def main():
         define={'dkb':'GAME_DKB','pkp':'GAME_POKOPIA','tk2':'GAME_TOTK2','bw2':'GAME_BOTW2'}[a.version]
         project=project.replace('-I../build\n',f'-I../build -D{define}=1 -DGAME_NS2=1\n')
         root=plistlib.loads((settings/'Root.plist').read_bytes())
-        root=bananza_pane(root) if a.version=='dkb' else pane_for(root,'ns2')
+        root=bananza_pane(root) if a.version=='dkb' else pane_for(root,'totk') if a.version in ('tk2','bw2') else pane_for(root,'ns2')
         (settings/'Root.plist').write_bytes(plistlib.dumps(root))
     elif botw:   # game_patches_botw.c instead of both Tears of the Kingdom files; GAME_BOTW for the runtime and the graphics layer
         project=project.replace('          - game_patches_botw.c','          - game_patches.c\n          - game_patches_v143.c')

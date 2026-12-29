@@ -23,21 +23,21 @@ typedef enum { PP_MFX_OFF, PP_MFX_SCENE, PP_MFX_SCREEN } pp_metalfx;
    picture: the mode (TOTK_OPERATION_MODE) and MetalFX to the screen, no frame-rate choice (its own 30). The same value. */
 /* PP_GAME_AOCX: Hyrule Warriors: Age of Calamity on the Zelda line (games/aocx/ios, Red Dead Redemption's runtime), Super
    Mario Odyssey's picture: the mode (TOTK_OPERATION_MODE) and MetalFX to the screen, no frame-rate choice (its own 30). */
-typedef enum { PP_GAME_TOTK, PP_GAME_BOTW, PP_GAME_TOTK_OLD, PP_GAME_ACNH, PP_GAME_ODYSSEY, PP_GAME_MK8DX = PP_GAME_ODYSSEY,
+typedef enum { PP_GAME_TOTK, PP_GAME_BOTW, PP_GAME_TOTK_OLD, PP_GAME_TK2, PP_GAME_BW2, PP_GAME_ACNH, PP_GAME_ODYSSEY, PP_GAME_MK8DX = PP_GAME_ODYSSEY,
                PP_GAME_RDR = PP_GAME_ODYSSEY, PP_GAME_AOCX = PP_GAME_ODYSSEY, PP_GAME_PLA = PP_GAME_ODYSSEY } pp_game;
 
 typedef struct {
     pp_mode mode;
     unsigned scene_w;    /* 0: automatic (the game's own handheld scene, 1600x900 docked); else one of the listed widths */
     int taa;             /* edge smoothing (MetalFX temporal anti-aliasing) */
-    int fps;             /* 30 or 60 (60: no fixed cap) */
-    int aspect_169;      /* Tears of the Kingdom only: 16:9 with bars instead of filling the screen */
+    int fps;             /* 30, 40, 60, or 120 (60/120: uncapped up to 60/120 Hz display; 30/40: held) */
+    int aspect_169;      /* Tears of the Kingdom / NS2 Zelda: 16:9 with bars instead of filling the screen */
     int present_60;      /* Custom only, from the old custom layer's 60 fps cap: the display paces 60 (DM_PRESENT_HZ=60),
                             as it did before the profiles, instead of the uncapped path; any frame-rate change clears it
                             (after PR #2287) */
 } pp_picture;
 
-#define PP_ENV_MAX 12
+#define PP_ENV_MAX 14
 typedef struct { const char *name, *value; } pp_var;   /* value NULL: leave the variable as it is */
 typedef struct { pp_var v[PP_ENV_MAX]; int n; } pp_env;
 

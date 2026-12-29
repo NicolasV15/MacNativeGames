@@ -247,15 +247,17 @@ class Profiles(unittest.TestCase):
             self.assertIn(decl, header)
 
     def test_the_profile_drives_the_runtime_at_game_start(self):
-        zelda = self.display[self.display.index('#ifndef GAME_NS2'):]
+        zelda = self.display[self.display.index('#if TOTK_USE_PROFILES'):]
         self.assertIn('pp_picture pic = totk_current_picture(&profile, &mfx);', zelda)
-        # the game as picture_settings.h names it: Breath of the Wild, Tears of the Kingdom 1.4.3, or 1.0 / 1.2.1 (after PR #2287)
+        # the game as picture_settings.h names it: Breath of the Wild, Tears of the Kingdom (NS1 & NS2)
         self.assertIn('pp_env_build(&pic, mfx, PP_THIS_GAME, &env);', zelda)
         header = (TOOLS.parent/'Sources/picture_settings.h').read_text()
-        for game in ('PP_GAME_BOTW', 'PP_GAME_TOTK', 'PP_GAME_TOTK_OLD'):
+        for game in ('PP_GAME_BOTW', 'PP_GAME_TOTK', 'PP_GAME_TOTK_OLD', 'PP_GAME_TK2', 'PP_GAME_BW2'):
             self.assertIn(f'#define PP_THIS_GAME {game}', header)
-        # overwrite 0: a devicectl value still wins; NULL leaves a variable alone
-        self.assertIn('if (env.v[i].value) setenv(env.v[i].name, env.v[i].value, 0);', zelda)
+        # externally supplied launch overrides stay untouched; profile-owned keys overwrite or unset (NULL)
+        self.assertIn('static NSSet<NSString *> *externalEnvKeys;', zelda)
+        self.assertIn('if (env.v[i].value) setenv(env.v[i].name, env.v[i].value, 1);', zelda)
+        self.assertIn('else unsetenv(env.v[i].name);', zelda)
 
     def test_the_profiles_30_fps_reaches_a_runtime_that_already_read_the_hold(self):
         # iPad A16 2026-11-18: Economy ran at 60. The touch controls draw their 60/30 button when the view loads, before
@@ -264,7 +266,7 @@ class Profiles(unittest.TestCase):
         # frame keys: the profiles' and Bananza's / Pokopia's presets lost their start-screen pick the same way (after PR #2287).
         sync = 'runtime_phone_fps_set(phone_fps && atoi(phone_fps) == 30 ? 30 : 60);'
         self.assertEqual(self.display.count(sync), 1)
-        self.assertLess(self.display.index('setenv(env.v[i].name, env.v[i].value, 0);'), self.display.index(sync))
+        self.assertLess(self.display.index('setenv(env.v[i].name, env.v[i].value, 1);'), self.display.index(sync))
         self.assertLess(self.display.index('apply_frame_env(&fe, 1);'), self.display.index(sync))
         self.assertGreater(self.display.index(sync), self.display.rindex('#endif'), 'outside the per-game branches')
         # ... and the button, drawn before Play, showed 60 while the game held 30: it is drawn again once the picture is set.
@@ -473,10 +475,15 @@ class TotkNs2Ios(unittest.TestCase):
         self.assertIn('#if !TARGET_OS_IPHONE', physics)
         self.assertIn('if (!getenv("TOTK_EXPORT_IOS") && e && !strcmp(e, "0")) return;', physics)
         tk2_canvas = (TOOLS.parents[1] / 'runtime/tk2_canvas.h').read_text()
+        self.assertIn('edition_canvas_request(rw, rh);', tk2_canvas)
+        self.assertNotIn('tk2_canvas_request', tk2_canvas)
         ro_host = (TOOLS.parents[1] / 'runtime/ro_host.c').read_text()
         self.assertNotIn('#error "ro_host.c is not built for iOS', ro_host)
         self.assertIn('ios_nro_embed', ro_host)
         self.assertIn('mach_vm_remap', ro_host)
+        main = (TOOLS.parent / 'Sources/main.m').read_text()
+        self.assertIn('#if !defined(GAME_NS2) || defined(GAME_TOTK2) || defined(GAME_BOTW2)', main)
+        self.assertIn('runtime_ios_sync_link_hz();', main)
 
     def _make_nro_fixture(self, root, digests):
         import hashlib
@@ -613,6 +620,7 @@ class BotwNs2Ios(unittest.TestCase):
         self.assertIn('verify_chunks', aoc)
         self.assertIn('aoc_pread', aoc)
         main = (TOOLS.parent / 'Sources/main.m').read_text()
+        self.assertIn('#if !defined(GAME_NS2) || defined(GAME_TOTK2) || defined(GAME_BOTW2)', main)
         self.assertIn('setenv("TOTK_AOC_DATA", aocData.fileSystemRepresentation, 1);', main)
         install = (TOOLS / 'install_device.py').read_text()
         self.assertIn("'--aoc-data'", install)
@@ -813,6 +821,7 @@ int main(int argc, char **argv) {{
                 self.assertEqual(written_parts, ['romfs.bin.000', 'romfs.bin.001', 'romfs.bin.002'])
                 self.assertEqual(remote['romfs.bin.000'] + remote['romfs.bin.001'] + remote['romfs.bin.002'], new_payload)
                 self.assertEqual(remote['romfs.sha256'], (new_sha + '\n').encode())
+
 
 if __name__ == '__main__':
     unittest.main()

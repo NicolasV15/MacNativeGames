@@ -101,10 +101,47 @@ static void app_active_changed(int active){
 void runtime_front_request_close(void){fprintf(stderr,"[totk] close requested; iOS apps are closed by the user\n");}
 void runtime_front_text_test(const char *op,const char *text){(void)text;fprintf(stderr,"[totk] text entry test \"%s\" ignored: iOS has no text entry bar (the keyboard request is cancelled)\n",op?op:"");}
 
-/* The display link's rate, which paces the game (mtl_display_hz): 60 on every iPhone / iPad, also a ProMotion one, whose
-   screen reports 120 (UIScreen.maximumFramesPerSecond with CADisableMinimumFrameDurationOnPhone). */
+/* The display link's rate, which paces the game (mtl_display_hz): 60 by default on every iPhone / iPad, or 120 on a
+   ProMotion display when requested (TOTK_IOS_MAX_HZ=120, 40/120 fps, or 40+40 / 60+60 / interpmax). Always capped by
+   the screen's real maximumFramesPerSecond so 60 Hz panels stay at 60. */
 #define TOTK_IOS_LINK_HZ 60
-int front_display_link_hz(void){return TOTK_IOS_LINK_HZ;}
+static _Atomic int g_ios_link_hz = TOTK_IOS_LINK_HZ;
+static int ios_screen_max_hz(void) {
+#if TARGET_OS_VISION
+    return TOTK_IOS_LINK_HZ;
+#else
+    int s = (int)UIScreen.mainScreen.maximumFramesPerSecond;
+    return s > 0 ? s : TOTK_IOS_LINK_HZ;
+#endif
+}
+static int ios_wanted_link_hz(void) {
+    int scr = ios_screen_max_hz();
+    int want = TOTK_IOS_LINK_HZ;
+    const char *mx = getenv("TOTK_IOS_MAX_HZ");
+    if (mx && *mx) {
+        int v = atoi(mx);
+        if (v >= 120) want = 120;
+        else if (v > 0 && v <= 60) return v < scr ? v : scr;
+    }
+    const char *lock = getenv("TOTK_FPS_LOCK");
+    if (lock && *lock) { int v = atoi(lock); if (v == 40 || v > 60) want = 120; }
+    const char *pfps = getenv("TOTK_PHONE_FPS");
+    if (pfps && *pfps) { int v = atoi(pfps); if (v == 40 || v > 60) want = 120; }
+    const char *mfx = getenv("TOTK_MFX");
+    if (mfx && (!strcmp(mfx, "interp40") || !strcmp(mfx, "interp60") || !strcmp(mfx, "interpmax"))) want = 120;
+    return want > scr ? scr : want;
+}
+int front_display_link_hz(void) { return atomic_load(&g_ios_link_hz); }
+void runtime_ios_sync_link_hz(void) {
+    int hz = ios_wanted_link_hz();
+    atomic_store(&g_ios_link_hz, hz);
+    void (^apply)(void) = ^{
+        if (displayLink) displayLink.preferredFrameRateRange = CAFrameRateRangeMake(hz, hz, hz);
+    };
+    if (NSThread.isMainThread) apply();
+    else dispatch_sync(dispatch_get_main_queue(), apply);
+    fprintf(stderr, "[totk] display link %d Hz (screen max %d Hz)\n", hz, ios_screen_max_hz());
+}
 
 @interface TOTKVsync:NSObject
 @end
@@ -167,7 +204,8 @@ void runtime_ios_attach_layer(CAMetalLayer *layer,UIView *host){
  [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n){(void)n;app_active_changed(0);}];
  [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n){(void)n;app_active_changed(1);}];
  vsyncTarget=[TOTKVsync new];displayLink=[CADisplayLink displayLinkWithTarget:vsyncTarget selector:@selector(tick:)];
- displayLink.preferredFrameRateRange=CAFrameRateRangeMake(TOTK_IOS_LINK_HZ,TOTK_IOS_LINK_HZ,TOTK_IOS_LINK_HZ);[displayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+ int linkHz=ios_wanted_link_hz();atomic_store(&g_ios_link_hz,linkHz);
+ displayLink.preferredFrameRateRange=CAFrameRateRangeMake(linkHz,linkHz,linkHz);[displayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
 }
 /* The controller's capture button (runtime/gamepad.m): the picture goes into the system photo library, as a console's
    Capture button does -- not into a folder, which the player cannot reach on an iPhone. The frame is the one the renderer

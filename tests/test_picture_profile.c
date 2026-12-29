@@ -71,7 +71,8 @@ static void env_performance_totk(void) {
     want(&e, "TOTK_MFX_OUTPUT", "0", w);            want(&e, "TOTK_TAA", "0", w);
     want(&e, "TOTK_PHONE_FPS", "(unset)", w);        want(&e, "DM_PRESENT_HZ", "(unset)", w);
     want(&e, "TOTK_ASPECT", "(unset)", w);          want(&e, "TOTK_SWITCH_SIZE", "(missing)", w);
-    CHECK(e.n == 9, "%s: %d variables, want the 9 the runtime reads", w, e.n);
+    want(&e, "TOTK_IOS_MAX_HZ", "(unset)", w);      want(&e, "TOTK_FPS_LOCK", "(unset)", w);
+    CHECK(e.n == 11, "%s: %d variables, want the 11 the runtime reads", w, e.n);
 }
 
 static void env_quality_docked(void) {
@@ -226,6 +227,42 @@ static void acnh(void) {
     want(&e, "TOTK_PHONE_FPS", "(missing)", "Quality, Odyssey");
 }
 
+static void ns2_zelda_and_promotion(void) {
+    pp_picture p; pp_env e;
+    pp_profile_picture(PP_PERFORMANCE, &p);
+    pp_env_build(&p, PP_MFX_OFF, PP_GAME_TK2, &e);
+    want(&e, "TOTK_OUTPUT_RES", "1280x720", "Performance, TK2");
+    want(&e, "TOTK_RENDER_RES", "(missing)", "TK2 uses TOTK_OUTPUT_RES");
+    want(&e, "TOTK_IOS_DRAWABLE_H", "(unset)", "TK2 720p default drawable");
+    p = (pp_picture){PP_DOCKED, 2560, 0, 120, 0, 0};
+    CHECK(pp_scene_effective(&p, PP_GAME_TK2) == 2560, "TK2 docked 2560x1440");
+    CHECK(pp_scene_effective(&p, PP_GAME_BW2) == 2560, "BW2 docked 2560x1440");
+    pp_env_build(&p, PP_MFX_OFF, PP_GAME_BW2, &e);
+    want(&e, "TOTK_OUTPUT_RES", "2560x1440", "BW2 2K");
+    want(&e, "TOTK_IOS_DRAWABLE_H", "1440", "BW2 2K drawable height");
+    want(&e, "TOTK_IOS_MAX_HZ", "120", "BW2 120 fps requests 120 Hz link");
+    want(&e, "TOTK_FPS_LOCK", "(unset)", "120 fps explicitly leaves TOTK_FPS_LOCK unset");
+    p = (pp_picture){PP_DOCKED, 1920, 0, 40, 1, 0};
+    pp_env_build(&p, PP_MFX_OFF, PP_GAME_TK2, &e);
+    want(&e, "TOTK_OUTPUT_RES", "1920x1080", "TK2 1080p 40fps");
+    want(&e, "TOTK_IOS_MAX_HZ", "120", "40 fps requests 120 Hz ProMotion");
+    want(&e, "TOTK_FPS_LOCK", "40", "40 fps sets lock");
+    want(&e, "TOTK_ASPECT", "0", "TK2 16:9 aspect");
+    p = (pp_picture){PP_HANDHELD, 0, 0, 40, 0, 0};
+    pp_env_build(&p, PP_MFX_OFF, PP_GAME_TOTK, &e);
+    want(&e, "TOTK_IOS_MAX_HZ", "120", "NS1 TotK 40 fps requests 120 Hz");
+    want(&e, "TOTK_FPS_LOCK", "40", "NS1 TotK 40 fps sets lock");
+    /* Switching back to 60 or 30 must explicitly emit NULL for both TOTK_IOS_MAX_HZ and TOTK_FPS_LOCK. */
+    p = (pp_picture){PP_HANDHELD, 0, 0, 60, 0, 0};
+    pp_env_build(&p, PP_MFX_OFF, PP_GAME_TK2, &e);
+    want(&e, "TOTK_IOS_MAX_HZ", "(unset)", "TK2 60 fps explicitly clears TOTK_IOS_MAX_HZ");
+    want(&e, "TOTK_FPS_LOCK", "(unset)", "TK2 60 fps explicitly clears TOTK_FPS_LOCK");
+    p = (pp_picture){PP_HANDHELD, 0, 0, 30, 0, 0};
+    pp_env_build(&p, PP_MFX_OFF, PP_GAME_TOTK, &e);
+    want(&e, "TOTK_IOS_MAX_HZ", "(unset)", "TotK 30 fps explicitly clears TOTK_IOS_MAX_HZ");
+    want(&e, "TOTK_FPS_LOCK", "(unset)", "TotK 30 fps explicitly clears TOTK_FPS_LOCK");
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--keys")) {   /* the Settings pane's values (tests/test_ios_packaging.py) */
         for (int i = PP_QUALITY; i <= PP_CUSTOM; i++) printf("%s%s", i ? " " : "", pp_profile_key((pp_profile)i));
@@ -248,6 +285,7 @@ int main(int argc, char **argv) {
     migration();
     present_60_and_old_totk_scene();
     acnh();
+    ns2_zelda_and_promotion();
     if (failures) return 1;
     puts("picture profiles ok");
     return 0;

@@ -6,7 +6,18 @@
 #include "fps_overlay.h"   /* the overlay modes (shared), as the Mac panel's "性能信息" row */
 
 static NSString *T(NSString *z, NSString *e) { return totk_ui_zh() ? z : e; }
+#if defined(GAME_TOTK2) || defined(GAME_BOTW2)
+static const unsigned SCENE_WIDTHS[] = {0, 2560, 1920, 1600, 1280, 960, 800, 640};   /* 0: automatic */
+#else
 static const unsigned SCENE_WIDTHS[] = {0, 1920, 1600, 1280, 960, 800, 640};   /* 0: automatic */
+#endif
+static BOOL screen_has_120hz(void) {
+#if TARGET_OS_VISION
+    return NO;
+#else
+    return UIScreen.mainScreen.maximumFramesPerSecond >= 120;
+#endif
+}
 static const int HUD_MODES[] = {HUD_MODE_OFF, HUD_MODE_BARE, HUD_MODE_MINIMAL, HUD_MODE_ALL, HUD_MODE_FULL};
 static NSString *hud_title(int mode) {
     switch (mode) {
@@ -66,7 +77,11 @@ static const unsigned SCENE_COUNT = sizeof SCENE_WIDTHS / sizeof *SCENE_WIDTHS;
     _scene = [self menuButton];
     _metalfx = [self menuButton];
     _taa = [UISwitch new]; [_taa addTarget:self action:@selector(taaChanged) forControlEvents:UIControlEventValueChanged];
+#if !defined(GAME_ACNH) && !SHELL_PORT
+    _fps = [self segments:(screen_has_120hz() ? @[@"30", @"40", @"60", @"120"] : @[@"30 fps", @"60 fps"]) action:@selector(fpsChanged)];
+#else
     _fps = [self segments:@[@"30 fps", @"60 fps"] action:@selector(fpsChanged)];
+#endif
     NSMutableArray<UIView *> *rows = [NSMutableArray arrayWithObject:bar];
     NSMutableArray<UIView *> *controls = [NSMutableArray array];
     [self add:T(@"模式", @"Mode") control:_mode rows:rows controls:controls];
@@ -160,7 +175,10 @@ static NSString *metalfx_title(pp_metalfx m) {
     NSString *names[] = {T(@"品质", @"Quality"), T(@"性能", @"Performance"), T(@"省电", @"Economy"), T(@"自定义", @"Custom")};
     _profileLabel.text = [NSString stringWithFormat:T(@"画面：%@", @"Profile: %@"), names[profile]];
     _mode.selectedSegmentIndex = _pic.mode == PP_DOCKED ? 1 : 0;
-    _fps.selectedSegmentIndex = _pic.fps == 30 ? 0 : 1;
+    if (_fps.numberOfSegments == 4)
+        _fps.selectedSegmentIndex = _pic.fps == 30 ? 0 : _pic.fps == 40 ? 1 : _pic.fps == 120 ? 3 : 2;
+    else
+        _fps.selectedSegmentIndex = _pic.fps == 30 ? 0 : 1;
     _taa.on = _pic.taa != 0;
     _aspect.selectedSegmentIndex = _pic.aspect_169 ? 1 : 0;
     __weak TOTKAdvancedView *weak = self;
@@ -223,6 +241,8 @@ static NSString *metalfx_title(pp_metalfx m) {
                                               @"60 fps: the speed corrections of the 60 FPS mod (tmouh/acnh-60fps); smoother, and heavier.")];
 #else
     [self effect:_fps text:_pic.fps == 30 ? T(@"30 fps：更凉、更省电。", @"30 fps: cooler, easier on the battery.")
+                         : _pic.fps == 40 ? T(@"40 fps：ProMotion 120 Hz 每 3 拍 1 帧，流畅且比 60 fps 更凉。", @"40 fps: every 3rd ProMotion 120 Hz refresh, smoother than 30 and cooler than 60.")
+                         : _pic.fps == 120 ? T(@"120 fps：不固定上限，最高到 ProMotion 120 Hz 刷新率。", @"120 fps: uncapped up to the 120 Hz ProMotion display rate.")
                          : _pic.present_60 ? T(@"60 fps：按屏幕 60 Hz 固定节奏（沿用以前的自定义设置；重新选一次帧率就改成不固定上限）。",
                                                @"60 fps, paced at the screen's 60 Hz (kept from the old custom settings; choosing the frame rate again makes it uncapped).")
                                           : T(@"60 fps：不固定上限，最高到屏幕的刷新率。", @"60 fps: no fixed cap, up to the screen's rate.")];
@@ -242,7 +262,14 @@ static NSString *metalfx_title(pp_metalfx m) {
 - (void)modeChanged { _pic.mode = _mode.selectedSegmentIndex == 1 ? PP_DOCKED : PP_HANDHELD; [self changed]; }
 - (void)setScene:(unsigned)w { _pic.scene_w = w; [self changed]; }
 - (void)taaChanged { _pic.taa = _taa.on; [self changed]; }
-- (void)fpsChanged { _pic.fps = _fps.selectedSegmentIndex == 0 ? 30 : 60; _pic.present_60 = 0; [self changed]; }
+- (void)fpsChanged {
+    if (_fps.numberOfSegments == 4) {
+        static const int rates[] = {30, 40, 60, 120};
+        NSInteger idx = _fps.selectedSegmentIndex;
+        _pic.fps = (idx >= 0 && idx < 4) ? rates[idx] : 60;
+    } else _pic.fps = _fps.selectedSegmentIndex == 0 ? 30 : 60;
+    _pic.present_60 = 0; [self changed];
+}
 - (void)aspectChanged { _pic.aspect_169 = _aspect.selectedSegmentIndex == 1; [self changed]; }
 - (void)setMetalfx:(pp_metalfx)m {
     _mfx = m;

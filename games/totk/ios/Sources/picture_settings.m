@@ -18,7 +18,8 @@ pp_picture totk_current_picture(pp_profile *profile, pp_metalfx *mfx) {
         unsigned w = 0;
         pic.scene_w = pp_scene_parse([d stringForKey:@"TOTK_CUSTOM_SCENE"].UTF8String, &w) ? w : 0;
         pic.taa = [d boolForKey:@"TOTK_CUSTOM_TAA"];
-        pic.fps = [[d stringForKey:@"TOTK_CUSTOM_FPS"] isEqualToString:@"30"] ? 30 : 60;
+        NSString *cfps = [d stringForKey:@"TOTK_CUSTOM_FPS"];
+        pic.fps = [cfps isEqualToString:@"30"] ? 30 : [cfps isEqualToString:@"40"] ? 40 : [cfps isEqualToString:@"120"] ? 120 : 60;
         pic.aspect_169 = [[d stringForKey:@"TOTK_CUSTOM_ASPECT"] isEqualToString:@"0"];
         pic.present_60 = [d boolForKey:@"TOTK_CUSTOM_PRESENT_60"];
     }
@@ -35,7 +36,7 @@ void totk_save_custom_picture(const pp_picture *p) {
     [d setObject:p->mode == PP_DOCKED ? @"docked" : @"handheld" forKey:@"TOTK_CUSTOM_MODE"];
     [d setObject:@(pp_scene_key(p->scene_w)) forKey:@"TOTK_CUSTOM_SCENE"];
     [d setBool:p->taa != 0 forKey:@"TOTK_CUSTOM_TAA"];
-    [d setObject:p->fps == 30 ? @"30" : @"60" forKey:@"TOTK_CUSTOM_FPS"];
+    [d setObject:(p->fps == 30 ? @"30" : p->fps == 40 ? @"40" : p->fps == 120 ? @"120" : @"60") forKey:@"TOTK_CUSTOM_FPS"];
     [d setObject:p->aspect_169 ? @"0" : @"" forKey:@"TOTK_CUSTOM_ASPECT"];
     [d setBool:p->present_60 != 0 forKey:@"TOTK_CUSTOM_PRESENT_60"];
     totk_choose_profile(PP_CUSTOM);

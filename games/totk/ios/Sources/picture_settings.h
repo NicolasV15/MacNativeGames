@@ -4,6 +4,10 @@
 
 #if defined(GAME_BOTW)
 #define PP_THIS_GAME PP_GAME_BOTW
+#elif defined(GAME_TOTK2)
+#define PP_THIS_GAME PP_GAME_TK2
+#elif defined(GAME_BOTW2)
+#define PP_THIS_GAME PP_GAME_BW2
 #elif defined(GAME_ACNH)
 #define PP_THIS_GAME PP_GAME_ACNH
 #elif defined(GAME_ODYSSEY)

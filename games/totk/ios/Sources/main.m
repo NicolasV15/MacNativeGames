@@ -28,6 +28,15 @@ int totk_host_main(int argc, char **argv);
 void runtime_ios_attach_layer(CAMetalLayer *layer, UIView *host);
 void runtime_ios_sync_drawable(UIView *host);
 void runtime_ios_sync_safe_area(UIView *host);
+#if !SHELL_PORT
+void runtime_ios_sync_link_hz(void);
+void nvn_fps_lock_set(int fps);
+#endif
+#if !defined(GAME_NS2) || defined(GAME_TOTK2) || defined(GAME_BOTW2)
+#define TOTK_USE_PROFILES 1
+#else
+#define TOTK_USE_PROFILES 0
+#endif
 static char *host_argv[3];
 static BOOL outputResolutionFromEnvironment;
 static NSString *g_no_game_data;   // set when there is no RomFS image to play from (didFinishLaunching)
@@ -480,7 +489,10 @@ static void contrib_settings_sync(NSString *contrib) {
     __weak TOTKGameController *weak = self;
     void (^start)(void) = ^{
         apply_display_settings();
-        // The 60/30 button was drawn before Play; it shows the frame rate the picture holds now.
+#if !SHELL_PORT
+        runtime_ios_sync_link_hz();
+#endif
+        // The frame-rate button was drawn before Play; it shows the frame rate the picture holds now.
         for (UIView *v in weak.view.subviews) if ([v isKindOfClass:TOTKTouchPad.class]) [v setNeedsDisplay];
         runtime_ios_sync_drawable(weak.gameView);   // the drawable follows the chosen picture (TOTK_IOS_DRAWABLE_H)
         [weak boot];
@@ -589,7 +601,7 @@ static void audio_observe(void) {
     }];
 }
 
-#if !TARGET_OS_VISION && defined(GAME_NS2)
+#if !TARGET_OS_VISION && !TOTK_USE_PROFILES
 /* apply_settings runs before the window scene exists, so there is no scene screen to ask yet. */
 static NSDictionary *pref_row(NSDictionary *root, NSString *key) {
     for (NSDictionary *item in root[@"PreferenceSpecifiers"] ?: @[])
@@ -597,7 +609,7 @@ static NSDictionary *pref_row(NSDictionary *root, NSString *key) {
     return nil;
 }
 #endif
-#ifdef GAME_NS2
+#if !TOTK_USE_PROFILES
 /* Bananza's and Pokopia's presets hand their operation mode and frame pacing over through these two. */
 static void apply_operation_mode(const char *mode) {
     setenv("TOTK_OPERATION_MODE", mode, 1);
@@ -614,11 +626,11 @@ static void apply_frame_env(const totk_frame_env *e, int overwrite) {
 #if !TARGET_OS_VISION
 /* The picture and frame rate, applied once, just before the game thread starts, so the start screen's pick counts (after
    PR #433: applying them in didFinishLaunching as well left a 1080 drawable behind when the start screen then turned
-   Full HD off). Tears of the Kingdom and Breath of the Wild: the picture profile, MetalFX and the custom combination
-   (picture_settings.m, picture_profile.c; user 2026-11-17). Bananza and Pokopia: their presets
-   (settings_map.c). Every key keeps a devicectl value (overwrite=0). */
+   Full HD off). Tears of the Kingdom and Breath of the Wild (NS1 & NS2): the picture profile, MetalFX and the custom
+   combination (picture_settings.m, picture_profile.c). Bananza and Pokopia: their presets (settings_map.c).
+   Every key keeps a devicectl value (overwrite=0). */
 static void apply_display_settings(void) {
-#ifdef GAME_NS2
+#if !TOTK_USE_PROFILES
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
 #endif
 #ifdef GAME_DKB
@@ -634,25 +646,37 @@ static void apply_display_settings(void) {
         char height[16];snprintf(height,sizeof height,"%u",h);setenv("TOTK_IOS_DRAWABLE_H",height,0);
     }
 #endif
-#ifndef GAME_NS2
+#if TOTK_USE_PROFILES
     pp_profile profile; pp_metalfx mfx;
     pp_picture pic = totk_current_picture(&profile, &mfx);
     pp_env env;
-    pp_env_build(&pic, mfx, PP_THIS_GAME, &env);   /* Breath of the Wild, Tears of the Kingdom 1.4.3, or 1.0 / 1.2.1 */
-    for (int i = 0; i < env.n; i++) if (env.v[i].value) setenv(env.v[i].name, env.v[i].value, 0);
-    fprintf(stderr, "[totk] picture: profile %s, metalfx %s; %s, scene %s, taa %s, %s fps, drawable %s\n",
-            pp_profile_key(profile), pp_metalfx_key(mfx), getenv("TOTK_OPERATION_MODE") ?: "?", getenv("TOTK_RENDER_RES") ?: "?",
-            getenv("TOTK_TAA") ?: "?", pic.fps == 30 ? "30" : "60", getenv("TOTK_IOS_DRAWABLE_H") ?: "default");
+    pp_env_build(&pic, mfx, PP_THIS_GAME, &env);   /* BotW, TotK (NS1 & NS2), or ports */
+    /* Record once which profile keys were externally provided at process launch (e.g. devicectl):
+       externally supplied keys remain untouched, while all other keys are overwritten or unset so
+       switching back from 40/120 fps to 60/30 never leaves stale TOTK_IOS_MAX_HZ/TOTK_FPS_LOCK behind. */
+    static NSSet<NSString *> *externalEnvKeys;
+    if (!externalEnvKeys) {
+        NSMutableSet<NSString *> *found = [NSMutableSet set];
+        for (int i = 0; i < env.n; i++)
+            if (getenv(env.v[i].name) != NULL) [found addObject:@(env.v[i].name)];
+        externalEnvKeys = [found copy];
+    }
+    for (int i = 0; i < env.n; i++) {
+        if ([externalEnvKeys containsObject:@(env.v[i].name)]) continue;
+        if (env.v[i].value) setenv(env.v[i].name, env.v[i].value, 1);
+        else unsetenv(env.v[i].name);
+    }
+    fprintf(stderr, "[totk] picture: profile %s, metalfx %s; %s, res %s, taa %s, %d fps, drawable %s, max_hz %s\n",
+            pp_profile_key(profile), pp_metalfx_key(mfx), getenv("TOTK_OPERATION_MODE") ?: "?",
+            getenv("TOTK_OUTPUT_RES") ?: getenv("TOTK_RENDER_RES") ?: "?",
+            getenv("TOTK_TAA") ?: "?", pic.fps, getenv("TOTK_IOS_DRAWABLE_H") ?: "default",
+            getenv("TOTK_IOS_MAX_HZ") ?: "60");
 #else
     totk_preset_env prenv;
     totk_preset_env_build([d boolForKey:@"TOTK_DOCKED"], &prenv);
     if (prenv.drawable) setenv("TOTK_IOS_DRAWABLE_H", prenv.drawable, 0);
     if (prenv.scene)   // docked Tears of the Kingdom: the Switch's 1600x900 or HD 1920x1080 (the pane's TOTK_DOCKED_SCENE row)
         setenv("TOTK_RENDER_RES", totk_docked_scene([d stringForKey:@"TOTK_DOCKED_SCENE"].UTF8String), 0);
-#if defined(GAME_TOTK2) || defined(GAME_BOTW2)
-    if (!outputResolutionFromEnvironment)
-        setenv("TOTK_OUTPUT_RES", [d boolForKey:@"TOTK_DOCKED"] ? "1920x1080" : "1280x720", 0);
-#endif
     setenv("TOTK_MFX_OUTPUT", prenv.output_upscale, 0);
     apply_operation_mode(prenv.operation);
     /* Breath of the Wild's docked scene (its pane's TOTK_BOTW_SCENE row; the start screen's 1080p original / HD), set
@@ -664,10 +688,15 @@ static void apply_display_settings(void) {
     totk_frame_env fe;
     if (totk_preset_frame_env_build(fps.UTF8String, &fe)) apply_frame_env(&fe, 1);
 #endif
-    /* The touch controls drew their 60 / 30 button before Play, and the runtime kept the hold it read then (hle_nvn.c
-       phone_holds_30 reads TOTK_PHONE_FPS once): every game takes the hold from the environment just handed over (iPad
-       A16 2026-11-18: Economy ran at 60; Bananza's and Pokopia's start-screen frame rate was lost the same way; after
-       PR #2287). */
+    /* The touch controls drew their frame-rate button before Play, and the runtime kept the hold it read then (hle_nvn.c
+       phone_holds_30 / fps_lock_now read TOTK_PHONE_FPS / TOTK_FPS_LOCK once): every game takes the hold from the
+       environment just handed over (iPad A16 2026-11-18: Economy ran at 60; Bananza's and Pokopia's start-screen frame
+       rate was lost the same way; after PR #2287). */
+#if !SHELL_PORT
+    const char *fps_lock = getenv("TOTK_FPS_LOCK");
+    nvn_fps_lock_set(0);
+    if (fps_lock && *fps_lock) nvn_fps_lock_set(atoi(fps_lock));
+#endif
     const char *phone_fps = getenv("TOTK_PHONE_FPS");
     runtime_phone_fps_set(phone_fps && atoi(phone_fps) == 30 ? 30 : 60);
 }
@@ -710,7 +739,7 @@ static void apply_settings(void) {
        changed is stored once: the pane then shows what the game uses. */
     NSDictionary *stored = [d persistentDomainForName:NSBundle.mainBundle.bundleIdentifier] ?: @{};
     for (NSString *key in pad) if (!stored[key]) [d setObject:pad[key] forKey:key];
-#if !TARGET_OS_VISION && !defined(GAME_NS2)
+#if !TARGET_OS_VISION && TOTK_USE_PROFILES
     /* The picture rows of before the profiles become the custom profile, once (picture_settings.m). */
     totk_migrate_picture_rows();
 #endif
@@ -734,7 +763,7 @@ static void apply_settings(void) {
     }
 #if !TARGET_OS_VISION
     NSString *layer;
-#ifdef GAME_NS2
+#if !TOTK_USE_PROFILES
     /* The presets: the Full HD switch owns the drawable and the scene, the frame row owns the pacing. Their picture
        is handed over by apply_display_settings when the game starts, after the start screen; here only the frame row
        goes (overwrite 0) and is checked, and apply_display_settings sets it again. */

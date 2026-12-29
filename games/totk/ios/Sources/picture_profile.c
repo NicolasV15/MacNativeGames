@@ -4,9 +4,9 @@
 static const char *const PROFILE_KEYS[] = {"quality", "performance", "economy", "custom"};
 static const char *const METALFX_KEYS[] = {"off", "scene", "screen"};
 
-/* The scene sizes: what game_patches_botw.c phone_scene_custom and TotK's render_res take on the phone. */
+/* The scene sizes: what game_patches_botw.c phone_scene_custom, TotK's render_res, and NS2 Zelda's TOTK_OUTPUT_RES take. */
 static const struct { const char *size; unsigned width; } SCENES[] = {
-    {"1920x1080", 1920}, {"1600x900", 1600}, {"1280x720", 1280}, {"960x540", 960}, {"800x450", 800}, {"640x360", 640}};
+    {"2560x1440", 2560}, {"1920x1080", 1920}, {"1600x900", 1600}, {"1280x720", 1280}, {"960x540", 960}, {"800x450", 800}, {"640x360", 640}};
 
 /* The profiles (user 2026-11-17): Quality the sharpest, docked; Performance the default, handheld at the game's own
    phone scene; Economy the coolest. */
@@ -57,27 +57,33 @@ int pp_profile_picture(pp_profile p, pp_picture *out) {
    (game_patches_botw.c patch_render_1080); Tears of the Kingdom scales its scene by the canvas (game_patches_v143.c
    render_res_publish) and runs a handheld scene up to 1600x900, as its old custom layer offered (final review 2026-11-18). */
 static unsigned canvas_w(const pp_picture *p) { return p->mode == PP_DOCKED ? 1920 : 1280; }
-static int is_totk(pp_game g) { return g == PP_GAME_TOTK || g == PP_GAME_TOTK_OLD; }   /* every Tears of the Kingdom version */
+static int is_totk(pp_game g) { return g == PP_GAME_TOTK || g == PP_GAME_TOTK_OLD; }   /* every Switch 1 Tears of the Kingdom version */
+static int is_ns2_zelda(pp_game g) { return g == PP_GAME_TK2 || g == PP_GAME_BW2; }
 unsigned pp_scene_limit(const pp_picture *p, pp_game g) {
     if (g == PP_GAME_ACNH || g == PP_GAME_ODYSSEY) return canvas_w(p);   /* the game draws its own scene: no size to choose */
+    if (is_ns2_zelda(g)) return p->mode == PP_DOCKED ? 2560 : 1920;      /* NS2 Zelda own heaps hold up to 2560x1440 */
     return p->mode == PP_DOCKED ? 1920 : is_totk(g) ? 1600 : 1280;
 }
 /* Automatic is the game's own scene: docked 1600x900; handheld 960x540, but 1280x720 on Tears of the Kingdom 1.0 / 1.2.1
-   (it was passed as 960x540 there, below what those versions ran before; after PR #2287). */
+   (it was passed as 960x540 there, below what those versions ran before; after PR #2287). NS2 Zelda defaults to
+   1280x720 handheld / 1920x1080 docked and scales cleanly up to 2560x1440 on iPad Pro. */
 unsigned pp_scene_effective(const pp_picture *p, pp_game g) {
     if (g == PP_GAME_ACNH || g == PP_GAME_ODYSSEY) return canvas_w(p);
-    unsigned own = p->mode == PP_DOCKED ? 1600 : g == PP_GAME_TOTK_OLD ? 1280 : 960;
+    unsigned own = is_ns2_zelda(g) ? (p->mode == PP_DOCKED ? 1920 : 1280)
+                 : p->mode == PP_DOCKED ? 1600 : g == PP_GAME_TOTK_OLD ? 1280 : 960;
     unsigned w = p->scene_w ? p->scene_w : own, limit = pp_scene_limit(p, g);
     return w > limit ? limit : w;
 }
-int pp_mfx_scene_acts(const pp_picture *p, pp_game g) { return pp_scene_effective(p, g) < canvas_w(p); }
+int pp_mfx_scene_acts(const pp_picture *p, pp_game g) {
+    if (is_ns2_zelda(g)) return 0;   /* NS2 Zelda renders directly at TOTK_OUTPUT_RES; MetalFX acts on screen output */
+    return pp_scene_effective(p, g) < canvas_w(p);
+}
 
 static void put(pp_env *e, const char *name, const char *value) { e->v[e->n].name = name; e->v[e->n].value = value; e->n++; }
 
-/* What the runtime reads at game start (main.m apply_display_settings). The drawable: docked's 1080 rows, or the view's
-   own pixels when MetalFX also enlarges the canvas to the screen. "60" is the uncapped path, or the display's 60 Hz pace for a Custom combination
-   brought over from the old custom layer (present_60), "30" the phone's hold. Automatic is passed as the size it
-   resolves to (pp_scene_effective). */
+/* What the runtime reads at game start (main.m apply_display_settings). The drawable: docked's 1080 rows (or 1440 for
+   NS2 2K), or the view's own pixels when MetalFX also enlarges the canvas to the screen. "60"/"120" are uncapped up to
+   the display link rate; "30" is the phone's hold; "40" locks 40 fps on 120 Hz ProMotion. */
 void pp_env_build(const pp_picture *p, pp_metalfx m, pp_game g, pp_env *out) {
     out->n = 0;
     if (g == PP_GAME_ACNH || g == PP_GAME_ODYSSEY) {   /* the mode, MetalFX (its screen stage); Animal Crossing's 30 or 60 (frame_rate.c) */
@@ -89,17 +95,25 @@ void pp_env_build(const pp_picture *p, pp_metalfx m, pp_game g, pp_env *out) {
         return;
     }
     unsigned w = pp_scene_effective(p, g);
-    const char *scene = "960x540";
+    const char *scene = is_ns2_zelda(g) ? "1280x720" : "960x540";
     for (unsigned i = 0; i < sizeof SCENES / sizeof *SCENES; i++) if (SCENES[i].width == w) scene = SCENES[i].size;
     put(out, "TOTK_OPERATION_MODE", p->mode == PP_DOCKED ? "docked" : "handheld");
-    put(out, "TOTK_IOS_DRAWABLE_H", m == PP_MFX_SCREEN ? "0" : p->mode == PP_DOCKED ? "1080" : NULL);
-    put(out, "TOTK_RENDER_RES", scene);
+    if (is_ns2_zelda(g)) {
+        const char *dh = m == PP_MFX_SCREEN ? "0" : w >= 2560 ? "1440" : (p->mode == PP_DOCKED || w >= 1920) ? "1080" : NULL;
+        put(out, "TOTK_IOS_DRAWABLE_H", dh);
+        put(out, "TOTK_OUTPUT_RES", scene);
+    } else {
+        put(out, "TOTK_IOS_DRAWABLE_H", m == PP_MFX_SCREEN ? "0" : p->mode == PP_DOCKED ? "1080" : NULL);
+        put(out, "TOTK_RENDER_RES", scene);
+    }
     put(out, "TOTK_MFX_UPSCALE", m == PP_MFX_OFF ? "0" : "1");
     put(out, "TOTK_MFX_OUTPUT", m == PP_MFX_SCREEN ? "1" : "0");
     put(out, "TOTK_TAA", p->taa ? "1" : "0");
     put(out, "TOTK_PHONE_FPS", p->fps == 30 ? "30" : NULL);
     put(out, "DM_PRESENT_HZ", p->fps == 60 && p->present_60 ? "60" : NULL);
-    put(out, "TOTK_ASPECT", is_totk(g) && p->aspect_169 ? "0" : NULL);
+    put(out, "TOTK_ASPECT", (is_totk(g) || is_ns2_zelda(g)) && p->aspect_169 ? "0" : NULL);
+    put(out, "TOTK_IOS_MAX_HZ", (p->fps == 40 || p->fps == 120) ? "120" : NULL);
+    put(out, "TOTK_FPS_LOCK", p->fps == 40 ? "40" : NULL);
 }
 
 static int is(const char *s, const char *v) { return s && !strcmp(s, v); }
