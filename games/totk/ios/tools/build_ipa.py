@@ -2,12 +2,18 @@
 """Build an unsigned, sideloadable iPhone/iPad IPA from a prepared work tree: Tears of the Kingdom (v0, v121, v143)
 or Breath of the Wild (botw160, botw190; the runtime and graphics layer built with GAME_BOTW, game_patches_botw.c, its own
 shader list and the add-on content beside the RomFS)."""
-import argparse, json, os, plistlib, shutil, struct, subprocess, sys, time, zlib
+import argparse, json, os, plistlib, re, shutil, struct, subprocess, sys, time, zlib
 from pathlib import Path
 from compile_seed import METAL_FLAGS, seed_flags
 from device_pipelines import device_gpus, make as make_device_pipelines, seed_check
 from xcode_dir import developer_dir
 import settings_strings
+
+# Exact allowlist of filenames accepted by totk_shader_seed.h totk_seed_import_into (prevents NS2 sidecars such as
+# game-shader-keys.json from entering seed-manifest.json and tripping "Unsafe startup shader seed filename").
+SEED_MANIFEST_FILE = re.compile(
+    r'^(?:[0-9a-f]{64}\.variants|[0-9a-f]{64}-[0-9a-f]{12}_b\.(?:metal|json|metallib)|pso_title\.tsv|pso_manifest\.tsv|shader-keys\.json)$'
+)
 
 def pane_for(root, app):
     """The pane for one app, in place: app is 'totk', 'botw' or 'ns2' (Bananza, Pokopia). A row Root.plist marks with
@@ -289,9 +295,10 @@ def main():
     # The file list: every shader file with its SHA-256. Hashes the manifest already has are kept (the seed's own files,
     # checked when it was prepared, and the metallibs compile_seed.py hashed); only a file it lacks is read, so a build
     # whose seed did not change hashes nothing (all ~100,000 files were read again in each build, 2026-10-22).
-    # shader_map.tsv is read in place (DM_NVN_SHMAP); the importer accepts only shader files, so it stays out of the list.
+    # shader_map.tsv, pipelines-*, variant-*, and NS2 metadata sidecars (e.g. game-shader-keys.json) stay out of
+    # manifest['files'] so totk_shader_seed.h's filename allowlist accepts the seed cleanly.
     manifest=json.loads((seed/'seed-manifest.json').read_text()); known=manifest.get('files',{})
-    names=sorted(n for n in os.listdir(seed) if n not in ('seed-manifest.json','shader_map.tsv') and not n.startswith(('pipelines-','variant-')) and (seed/n).is_file())
+    names=sorted(n for n in os.listdir(seed) if SEED_MANIFEST_FILE.match(n) and (seed/n).is_file())
     manifest['files']={n:known.get(n) or hashlib.sha256((seed/n).read_bytes()).hexdigest() for n in names}
     (seed/'seed-manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
     # Generate the app project with resolved identity and the embedded-segment linker flags.
