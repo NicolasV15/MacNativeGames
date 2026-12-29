@@ -283,6 +283,32 @@
     }
    ]
   },
+  "games/botw2/prebuilt/ios-arm64/libtotk_xlate.a": {
+   "code_sha256": "8416f89a811c17ff2264ce64f77ffdfe0a4a0c9bb5c35c0874c288bfb51ea2d4",
+   "history": [
+    {
+     "code_sha256": "8416f89a811c17ff2264ce64f77ffdfe0a4a0c9bb5c35c0874c288bfb51ea2d4",
+     "date": "2026-12-29",
+     "commit": "(this commit)",
+     "why": "NS2 版旷野之息（bw2）的 iPhone / iPad 设备端着色器翻译静态库（build_app.py NS2 own_device_translator，game_device_translator），用 games/totk/tools/totk_xlate 源码、按本文件夹 libtotk_xlate.patches（与 games/botw2/prebuilt/macos-arm64/totk_xlate.patches 完全一致，0001..0021）经 publish_ios_lib.sh（.NET SDK 10.0.401，NativeAOT ios-arm64 10.0.12）编译。包含 0017..0019、Service.cs word_offsets、TensorMsl.cs HMMA（含超 32 KiB 线程组内存的小草稿路径）、0020 保护带剔除指令 0x80d 与 0021 影片放大网络 64 位整数/进位。",
+     "necessary": "必要：bw2 的 8,939 个顶点着色器中有 2,447 个包含 0x80d（缺 0020 会整批翻译失败并丢模型），影片放大网络的 5 个计算着色器需要 0021 与 TensorMsl 小草稿路径，且需要 0017..0019 与 word_offsets。为 bw2 独立发布设备端静态库而不修改 games/totk/prebuilt/ios-arm64 或 games/totk2/prebuilt/ios-arm64，可保持 Switch 1 与其他 iOS 游戏逐字节不变、无需重翻缓存。",
+     "evidence": "publish_ios_lib.sh 21 补丁顺序应用并通过 NativeAOT ios-arm64 静态链接（36 MB，sha256 8416f89a811c17ff2264ce64f77ffdfe0a4a0c9bb5c35c0874c288bfb51ea2d4）；tests/test_device_translator.py、tests/test_translator_recipes.py、tests/test_xlate_hmma_matrix.py、tests/test_translator_changes.py 全部通过。"
+    }
+   ]
+  },
+  "games/botw2/prebuilt/ios-arm64/libtotk_xlate_bootstrap.o": {
+   "code_sha256": "14bd9d44df29303ecc51d5e27c3a396ba147c82f1ef10a77707292af5d67499a",
+   "history": [
+    {
+     "code_sha256": "14bd9d44df29303ecc51d5e27c3a396ba147c82f1ef10a77707292af5d67499a",
+     "date": "2026-12-29",
+     "commit": "(this commit)",
+     "why": "与 games/botw2/prebuilt/ios-arm64/libtotk_xlate.a 配套的 .NET NativeAOT ios-arm64 运行时启动对象（libbootstrapperdll.o），与 games/totk 和 games/totk2 的 ios-arm64 版本逐字节相同。",
+     "necessary": "必要：build_device_translator 按目标目录校验并复制 libtotk_xlate.a 与 libtotk_xlate_bootstrap.o 两件产物供 build_ipa.py 显式链接，确保设备端首调前完成 .NET NativeAOT 运行时初始化。",
+     "evidence": "publish_ios_lib.sh 输出及 shasum -a 256 核对（14bd9d44df29303ecc51d5e27c3a396ba147c82f1ef10a77707292af5d67499a）；tests/test_device_translator.py、tests/test_translator_changes.py。"
+    }
+   ]
+  },
   "games/botw2/prebuilt/macos-arm64/totk_xlate": {
    "code_sha256": "366d77186f14cfd1ac6cbefc2d539c961e156fe2ea618f560431eeeac9cfacea",
    "history": [
