@@ -779,11 +779,35 @@ static int g_par_lru_live;   // set by par_close_all; under g_par_mu
 #endif
 static int par_close_off(void) { const char *e = getenv("TOTK_PAR_CLOSE"); return e && !strcmp(e, "0"); }
 #endif
+/* Adaptive default open-archive LRU cap: on iOS GAME_TOTK_RT, devices with <6 GiB Metal working set (4-6 GB iPhones /
+   base iPads) keep at most 128 archives open; >=6 GiB keeps 256. TOTK_PAR_OPEN_MAX still overrides (0 disables). */
+static NSUInteger par_open_cap_for_ws(uint64_t ws, const char *e) {
+#if TARGET_OS_IPHONE && defined(GAME_TOTK_RT)
+    const long dflt = (ws > 0 && ws < (6ull << 30)) ? 128 : 256;
+#else
+    (void)ws;
+    const long dflt = 256;
+#endif
+    long v = e && *e ? atol(e) : dflt;
+    return v == 0 ? NSUIntegerMax : (NSUInteger)(v < 8 ? 8 : v);
+}
+static NSUInteger par_open_cap(void) {
+    static NSUInteger cap; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+#if TARGET_OS_IPHONE && defined(GAME_TOTK_RT)
+        const uint64_t ws = g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0;
+#else
+        const uint64_t ws = 0;
+#endif
+        cap = par_open_cap_for_ws(ws, getenv("TOTK_PAR_OPEN_MAX"));
+    });
+    return cap;
+}
 static void par_open_note(NSString *name) {
 #if defined(GAME_TOTK2) || defined(GAME_BOTW2)
     if (!g_par_lru_live) return;
 #endif
-    static NSUInteger cap; if (!cap) { const char *e = getenv("TOTK_PAR_OPEN_MAX"); long v = e && *e ? atol(e) : 256; cap = v == 0 ? NSUIntegerMax : (NSUInteger)(v < 8 ? 8 : v); }
+    const NSUInteger cap = par_open_cap();
     if (cap == NSUIntegerMax) return;
     if (!g_par_open_lru) g_par_open_lru = [NSMutableArray array];
     [g_par_open_lru removeObject:name]; [g_par_open_lru addObject:name];   // most recent last
@@ -809,9 +833,51 @@ static void par_close_all(const char *why) {
     old = nil;
 }
 #endif
+/* Residency-pressure trim: drop least-recently-used open pipeline archive handles down to keep (cap/4, clamped to
+   [8, 64] and < cap) and release the MTLBinaryArchive objects outside g_par_mu. Repeated calls while pressure persists
+   are a no-op once open count is at or below keep. Respects TOTK_PAR_OPEN_MAX=0 (disabled). */
+__attribute__((unused)) static NSUInteger par_evict_pressure(void) {
+    if (!g_par_on) return 0;
+    const NSUInteger cap = par_open_cap();
+    if (cap == NSUIntegerMax) return 0;
+    NSUInteger keep = cap / 4;
+    if (keep < 8) keep = 8;
+    if (keep > 64) keep = 64;
+    if (keep >= cap) keep = cap / 2;
+    NSMutableArray<id<MTLBinaryArchive>> *dropped = nil;
+    NSUInteger closed = 0, left = 0;
+    uint64_t total_closed = 0;
+    pthread_mutex_lock(&g_par_mu);
+#ifdef GAME_TOTK2
+    if (!g_par_lru_live) { pthread_mutex_unlock(&g_par_mu); return 0; }
+#endif
+    if (g_par_open_lru && g_par_open_lru.count > keep) {
+        dropped = [NSMutableArray arrayWithCapacity:g_par_open_lru.count - keep];
+        while (g_par_open_lru.count > keep) {
+            NSString *old = g_par_open_lru[0]; [g_par_open_lru removeObjectAtIndex:0];
+            id<MTLBinaryArchive> a = g_par_open[old];
+            if (a) [dropped addObject:a];
+            [g_par_open removeObjectForKey:old];
+            closed++;
+            g_par_open_closed++;
+        }
+        left = g_par_open_lru.count;
+        total_closed = g_par_open_closed;
+    }
+    pthread_mutex_unlock(&g_par_mu);
+    dropped = nil;   // release Metal binary archive objects outside g_par_mu
+    if (closed) {
+        static uint64_t trim_logs;
+        if (trim_logs++ < 8 || trim_logs % 50 == 0)
+            MLOG("pipeline archive: pressure trim closed %lu files (%lu open left, %llu closed total)",
+                 (unsigned long)closed, (unsigned long)left, (unsigned long long)total_closed);
+    }
+    return closed;
+}
 #define PAR_OPEN_NOTE(name) par_open_note(name)
 #else
 #define PAR_OPEN_NOTE(name) ((void)0)
+__attribute__((unused)) static NSUInteger par_evict_pressure(void) { return 0; }
 #endif
 /* The file is opened outside g_par_mu: Metal reads an archive's header when it opens it, and with the lock held every other
    thread's lookup (fill_row's "is it there", pso_new) waited for it. The packaging's archive check opened its 3,791 files so,

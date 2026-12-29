@@ -193,6 +193,7 @@ static void heap_file_backing(void) {
    graphics ledger, guest alias/heap/stack dirty+compressed, top VM tags, malloc in use, and Metal allocated size every
    <seconds> s and at each 100 MB step below 600 MB remaining. Weak hook so standalone C probes link without Metal. */
 __attribute__((weak)) void mtl_mem_classes(uint64_t *allocated, uint64_t *storage, uint64_t *storage_n);
+__attribute__((weak)) int dm_thermal_now(void);
 typedef struct { uint64_t dirty, compressed, resident; } mc_bytes;
 static void mc_walk(uint64_t lo, uint64_t hi, mc_bytes *range, mc_bytes *tags) {
  mach_vm_address_t addr=lo;natural_t depth=0;uint64_t page=vm_page_size;
@@ -222,10 +223,11 @@ static void mc_report(const char *why, long long left) {
  for(int k=0;k<5&&top[k]>=0&&o<(int)sizeof tagtxt;k++)o+=snprintf(tagtxt+o,sizeof tagtxt-(size_t)o,"%s%d:%llu",k?" ":"",top[k],MC_MB(tags[top[k]].dirty+tags[top[k]].compressed));
  malloc_statistics_t ms;memset(&ms,0,sizeof ms);malloc_zone_statistics(NULL,&ms);
  uint64_t metal=0,storage=0,storage_n=0;if(mtl_mem_classes)mtl_mem_classes(&metal,&storage,&storage_n);
- fprintf(stderr,"[mem-classes] %s: footprint %llu MB (peak %llu), left %lld MB | graphics ledger %llu MB (+%llu compressed) | guest dirty+compressed MB: alias %llu, heap %llu, stack %llu (resident %llu / %llu / %llu) | VM tags dirty+compressed MB %s | malloc in use %llu MB | Metal allocated %llu MB, storage textures %llu MB in %llu | internal %llu, compressed %llu MB\n",
+ int thermal=dm_thermal_now?dm_thermal_now():-1;
+ fprintf(stderr,"[mem-classes] %s: footprint %llu MB (peak %llu), left %lld MB | graphics ledger %llu MB (+%llu compressed) | guest dirty+compressed MB: alias %llu, heap %llu, stack %llu (resident %llu / %llu / %llu) | VM tags dirty+compressed MB %s | malloc in use %llu MB | Metal allocated %llu MB, storage textures %llu MB in %llu | internal %llu, compressed %llu MB | thermal %d\n",
   why,MC_MB(vm.phys_footprint),MC_MB(vm.ledger_phys_footprint_peak),left<0?-1LL:(long long)(left>>20),MC_MB(vm.ledger_tag_graphics_footprint),MC_MB(vm.ledger_tag_graphics_footprint_compressed),
   MC_MB(alias.dirty+alias.compressed),MC_MB(hp.dirty+hp.compressed),MC_MB(stack.dirty+stack.compressed),MC_MB(alias.resident),MC_MB(hp.resident),MC_MB(stack.resident),
-  tagtxt,MC_MB(ms.size_in_use),MC_MB(metal),MC_MB(storage),(unsigned long long)storage_n,MC_MB(vm.internal),MC_MB(vm.compressed));
+  tagtxt,MC_MB(ms.size_in_use),MC_MB(metal),MC_MB(storage),(unsigned long long)storage_n,MC_MB(vm.internal),MC_MB(vm.compressed),thermal);
 }
 static void *mc_thread(void *arg) {
  unsigned every=(unsigned)(uintptr_t)arg;long long last_step=1LL<<40;time_t last=0;int lines=0;

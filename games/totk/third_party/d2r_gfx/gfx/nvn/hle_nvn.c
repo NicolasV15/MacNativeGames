@@ -3520,24 +3520,123 @@ void nvn_fps_lock_set(int fps) {
     if (atomic_exchange(&g_fps_lock, fps) != fps) { if (fps) LOG("[nvn] 锁帧：%d 帧", fps); else LOG("[nvn] 锁帧：关"); }
 }
 int nvn_fps_lock(void) { return fps_lock_now(); }
+int dm_thermal_now(void);   // weak default below (-1 on Mac); strong definition in frontend_ios.m on iOS
+/* TOTK_THERMAL_GUARD (default 1 on iOS, 0 on macOS; 0 disables): watches dm_thermal_now() (0=nominal, 1=fair,
+   2=serious, 3=critical), logs state transitions, and applies a hysteresis frame-rate ceiling without overriding a
+   lower user cap: Serious -> 40 fps on 120 Hz / 30 fps on 60 Hz, Critical -> 30 fps, recover only after >=5s at <=Fair. */
+enum { THERMAL_NOMINAL = 0, THERMAL_FAIR = 1, THERMAL_SERIOUS = 2, THERMAL_CRITICAL = 3 };
+#define THERMAL_RECOVER_NS (5000000000ull)
+typedef struct {
+    int last_state;       /* -1 = unseen, else 0..3 */
+    int active_level;     /* 0 = none, 2 = serious, 3 = critical */
+    int cooling;          /* 1 while timing recovery at <= Fair */
+    uint64_t cool_since;  /* monotonic ns when <= Fair began */
+} thermal_guard_state;
+static const char *thermal_state_name(int st) {
+    switch (st) {
+    case THERMAL_NOMINAL:  return "nominal";
+    case THERMAL_FAIR:     return "fair";
+    case THERMAL_SERIOUS:  return "serious";
+    case THERMAL_CRITICAL: return "critical";
+    default:               return "unknown";
+    }
+}
+static int thermal_guard_enabled(void) {
+    static _Atomic int on = -1;
+    int v = atomic_load(&on);
+    if (v < 0) {
+        const char *e = getenv("TOTK_THERMAL_GUARD");
+#if TARGET_OS_IPHONE
+        v = !(e && !strcmp(e, "0"));
+#else
+        v = e && *e && strcmp(e, "0") != 0;
+#endif
+        int expected = -1;
+        if (atomic_compare_exchange_strong(&on, &expected, v)) {
+#if TARGET_OS_IPHONE
+            if (!v) LOG("[thermal] guard disabled (TOTK_THERMAL_GUARD=0)");
+#endif
+        } else {
+            v = expected;
+        }
+    }
+    return v;
+}
+static int thermal_guard_ceiling_for(int active_level, int display_hz) {
+    if (active_level >= THERMAL_CRITICAL) return 30;
+    if (active_level == THERMAL_SERIOUS) return display_hz >= 120 ? 40 : 30;
+    return 0;
+}
+static int thermal_guard_step(thermal_guard_state *s, int state, uint64_t now, int display_hz, int *recovered) {
+    if (recovered) *recovered = 0;
+    if (state < 0) return thermal_guard_ceiling_for(s->active_level, display_hz);
+    if (state >= THERMAL_CRITICAL) {
+        s->active_level = THERMAL_CRITICAL;
+        s->cooling = 0;
+        s->cool_since = 0;
+    } else if (state == THERMAL_SERIOUS) {
+        if (s->active_level < THERMAL_SERIOUS) s->active_level = THERMAL_SERIOUS;
+        s->cooling = 0;
+        s->cool_since = 0;
+    } else if (s->active_level > 0) {
+        if (!s->cooling) {
+            s->cooling = 1;
+            s->cool_since = now;
+        } else if (now >= s->cool_since && now - s->cool_since >= THERMAL_RECOVER_NS) {
+            s->active_level = 0;
+            s->cooling = 0;
+            s->cool_since = 0;
+            if (recovered) *recovered = 1;
+        }
+    }
+    return thermal_guard_ceiling_for(s->active_level, display_hz);
+}
+static int apply_thermal_ceiling(int base_fps, int therm_fps) {
+    if (therm_fps > 0 && (!base_fps || therm_fps < base_fps)) return therm_fps;
+    return base_fps;
+}
+static thermal_guard_state g_thermal_guard = {-1, 0, 0, 0};
+static _Atomic int g_thermal_cap = 0;
+static void thermal_guard_tick(uint64_t now) {
+    if (!thermal_guard_enabled()) { atomic_store(&g_thermal_cap, 0); return; }
+    int state = dm_thermal_now();
+    if (state < 0) { atomic_store(&g_thermal_cap, 0); return; }
+    int hz = g_paced_hz > 0 ? g_paced_hz : mtl_display_hz();
+    int prev_state = g_thermal_guard.last_state;
+    int recovered = 0;
+    int cap = thermal_guard_step(&g_thermal_guard, state, now, hz, &recovered);
+    g_thermal_guard.last_state = state;
+    atomic_store(&g_thermal_cap, cap);
+    if (prev_state >= 0 && state != prev_state) {
+        LOG("[thermal] state %s(%d) -> %s(%d): ceiling %d fps (display %d Hz)",
+            thermal_state_name(prev_state), prev_state, thermal_state_name(state), state, cap, hz);
+    } else if (prev_state < 0 && state >= THERMAL_SERIOUS) {
+        LOG("[thermal] initial state %s(%d): ceiling %d fps (display %d Hz)",
+            thermal_state_name(state), state, cap, hz);
+    }
+    if (recovered) {
+        LOG("[thermal] recovered after >=5s at <=fair (%s): ceiling released", thermal_state_name(state));
+    }
+}
 /* The rate the game is held at now (0: not held): a cutscene's own rate first (runtime_cutscene_fps), then 30 for a movie or
-   the phone's hold, then 30 / 40 / 50 / 60 for interpolation 30+30 / 40+40 / 50+50 / 60+60, else the frame lock. */
+   the phone's hold, then 30 / 40 / 50 / 60 for interpolation 30+30 / 40+40 / 50+50 / 60+60, else the frame lock,
+   bounded above by TOTK_THERMAL_GUARD without overriding a lower user cap. */
 static int game_hold_fps(void) {
     int cut = runtime_cutscene_fps();
     if (cut > 0) return cut;
-    if (runtime_game_fps_limit() == 30 || phone_holds_30()) return 30;
-    int m = mfx_hold_fps(mfx_enabled());
-#ifdef GAME_SPLR
-    int rate = m ? m : fps_lock_now();
-#if !TARGET_OS_IPHONE
+    int rate = 0;
+    if (runtime_game_fps_limit() == 30 || phone_holds_30()) rate = 30;
+    else {
+        int m = mfx_hold_fps(mfx_enabled());
+        rate = m ? m : fps_lock_now();
+    }
+#if defined(GAME_SPLR) && !TARGET_OS_IPHONE
     /* Keep the physical refresh rate for present_ticks. A 120 Hz screen
        needs two refreshes per game frame even with TOTK_UNCAPPED=0. */
     if (rate > 60 || (!rate && !g_uncapped && g_hz == 60 && g_paced_hz > 60)) rate = 60;
 #endif
+    if (thermal_guard_enabled()) rate = apply_thermal_ceiling(rate, atomic_load(&g_thermal_cap));
     return rate;
-#else
-    return m ? m : fps_lock_now();
-#endif
 }
 /* The leaderboard's pacing (runtime/board_upload.h): interp is the interpolation mode as the game's held rate (1: on
    without a held rate, 0: off); lock is the rate the game is held at without interpolation (0: not held). */
@@ -3612,6 +3711,7 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     uint64_t at = *idx < 4 ? o->avail[*idx] : 0, now = dm_detclock_enabled() ? guest_ns() : now_ns(), wait = at > now ? at - now : 0;
     o->follow = 0;   // 1 only where the display link paced this frame: present then restarts the beat at it (nvn_pace_follow); 0: the slot time paced it, as before
     if (!dm_detclock_enabled()) {   // 取图线程登记为时间约束线程（不再只在「来早了」时才登记：热态一直落后时也要声明） | Register the acquire thread as a time-constraint thread (no longer registered only when it "arrived early": it must also declare itself when it is constantly behind in the hot state)
+        thermal_guard_tick(now);
         static uint64_t rt_period; uint64_t period = present_period(o);
         if (period && rt_period != period) { rt_period = period; set_time_constraint(period); }
         rt_comp_tick(period);
@@ -4219,6 +4319,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     PSTEP(PS_WARM);
     present_cfg(o);
     uint64_t t0 = now_ns();
+    if (!dm_detclock_enabled()) thermal_guard_tick(t0);
     PSTEP(PS_CFG);
     if (async_replay()) {   // TOTK: the present (and the replay frame number below) run on the translation thread, after this frame's submits
         xjob j = {.kind = XJ_PRESENT, .win = o, .idx = idx, .period = present_period(o) / 1e9};
