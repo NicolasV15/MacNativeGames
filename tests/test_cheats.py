@@ -758,7 +758,8 @@ class TheNintendoSwitch2EditionsCheats(unittest.TestCase):
         self.assertLess(header.index('#elif defined(GAME_BOTW190)'), header.index('#define MNG_CHEATS_BID "CD57B23FA4BBAD65"'))
         self.assertLess(header.index('#elif defined(GAME_BOTW2)'), header.index('#define MNG_CHEATS_BID "417ADA05F4C747CD"'))
         for build, expected in (('botw190', [0x7b09e4, 0x7b09f8]), ('bw2', [0x428b84, 0x428b98])):
-            words = self.text(build).split(']')[-1].split()
+            body = next(s.split(']', 1)[1] for s in self.text(build).split('[')[1:] if s.startswith('MNG: Equipment Never Wears Out]'))
+            words = body.split()
             checks = [int(words[i + 1], 16) for i, w in enumerate(words) if w == '14050000']
             stores = [int(words[i + 1], 16) for i, w in enumerate(words) if w == '04000000']
             ends = [i for i, w in enumerate(words) if w == '20000000']
@@ -770,6 +771,49 @@ class TheNintendoSwitch2EditionsCheats(unittest.TestCase):
             self.assertLess(last_check, first_store, f'{build}: checks must all precede stores')
             self.assertEqual(len(ends), len(expected), build)
             self.assertTrue(all(e > first_store for e in ends), f'{build}: ends must close after all stores')
+
+    def test_breath_of_the_wild_lists_its_four_own_cheats(self):
+        """Breath of the Wild 1.9.0's own set: equipment never wears out, then invincible including ice water, infinite
+        stamina and infinite arrows. Each new write is the site of the downloaded 1.9.0 file, behind its retail-word check,
+        and stays in main's code."""
+        text = self.text('botw190')
+        self.assertEqual(re.findall(r'^\[(.*)\]$', text, re.M), [
+            'MacNativeGames',
+            'MNG: Equipment Never Wears Out',
+            'MNG: Invincible (Including Ice Water)',
+            'MNG: Infinite Stamina',
+            'MNG: Infinite Arrows',
+        ])
+        want = {
+            'MNG: Invincible (Including Ice Water)': [
+                (0xcc7174, 0xb9000013, 0xd503201f),
+                (0xcc4e70, 0xb90002b9, 0xd503201f),
+                (0xcc4e50, 0x97fb411a, 0xd503201f),
+            ],
+            'MNG: Infinite Stamina': [(0xcc7430, 0xbd00a668, 0xd503201f)],
+            'MNG: Infinite Arrows': [(0xd939c0, 0x4b160128, 0x51000128)],
+        }
+        sections = {s.split(']', 1)[0]: s.split(']', 1)[1].split() for s in text.split('[')[1:]}
+        code_end = 0x15a01a0   # nn::swkbd::ShowKeyboard, still in 1.9.0 main's code (game_version.h)
+        for name, sites in want.items():
+            words = sections[name]
+            got = []
+            for i, w in enumerate(words):
+                if w != '04000000':
+                    continue
+                off, new, retail = int(words[i + 1], 16), int(words[i + 2], 16), int(words[i - 1], 16)
+                self.assertEqual(words[i - 3:i], ['14050000', words[i + 1], f'{retail:08X}'], name)
+                self.assertEqual(off % 4, 0, name)
+                self.assertLess(off + 4, code_end, f'{name}: write at {off:#x} outside main\'s code')
+                self.assertNotEqual(new & 0x7c000000, 0x14000000, f'{name}: branch into a cave')
+                got.append((off, retail, new))
+            self.assertEqual(got, sites, name)
+            self.assertNotIn('08000000', words, name)
+        header = (ROOT/'games/totk/runtime/cheats_mng.h').read_text()
+        zh = header[header.index('#if defined(GAME_BOTW190)\n    {"MacNativeGames"'):]
+        zh = zh[:zh.index('#elif defined(GAME_BOTW2)')]
+        for chinese in ('生命不减（含冰水）', '无限耐力', '箭矢不减'):
+            self.assertIn(chinese, zh)
 
     def test_the_runtime_page_and_record(self):
         make = (ROOT/'games/totk/Makefile').read_text()

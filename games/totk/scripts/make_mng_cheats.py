@@ -213,7 +213,15 @@ BUILDS = {
 # on the app's own code, one past main), and a felled tree's trunk is a weapon with that -1 too, so it could not be cut
 # into wood any more (2026-12-27, the running game).
 BOTW190_DURABILITY = [(0x7b09e4, 0xaa0003e1, 0x910023e1), (0x7b09f8, 0x2a0003f5, 0x2a1f03f5)]
-BUILDS['botw190'] = dict(bid='CD57B23FA4BBAD65', game='Breath of the Wild 1.9.0', define='GAME_BOTW190', durability=BOTW190_DURABILITY)
+# The downloaded 1.9.0 file has "生命不减" (0xcc7174, 0xcc4e70) and a separate "生命锁定（第二部分）" (0xcc4e50, the
+# ice-water damage), "无限耐力" (0xcc7430) and "箭矢不减" (0xd939c0). The app's own versions write the same words, but
+# each behind its retail-word check, and the health cheat covers the ice-water site in the same switch.
+BOTW190_INVINCIBLE = [(0xcc7174, 0xb9000013, NOP), (0xcc4e70, 0xb90002b9, NOP), (0xcc4e50, 0x97fb411a, NOP)]
+BOTW190_STAMINA = [(0xcc7430, 0xbd00a668, NOP)]
+BOTW190_ARROWS = [(0xd939c0, 0x4b160128, 0x51000128)]   # SUB W8, W9, #0: the count is left as it is
+BUILDS['botw190'] = dict(bid='CD57B23FA4BBAD65', game='Breath of the Wild 1.9.0', define='GAME_BOTW190',
+                         durability=BOTW190_DURABILITY, invincible=BOTW190_INVINCIBLE, stamina=BOTW190_STAMINA,
+                         arrows=BOTW190_ARROWS)
 
 # Breath of the Wild Nintendo Switch 2 Edition 1.9.0 (build id 417ADA05F4C747CD): main+0x428a94 is the same equipment wear
 # function (the identical seven words at main+0x428b80..0x428b98 around the damage-subtract virtual call, spare stack slot
@@ -259,8 +267,15 @@ def cheats(at=None):
     is a heading."""
     at = at or BUILDS['v143']
     if 'durability' in at:
-        return [('MacNativeGames', 'MacNativeGames 自带', []),
+        rows = [('MacNativeGames', 'MacNativeGames 自带', []),
                 ('MNG: Equipment Never Wears Out', '武器、弓和盾的耐久不减', patch_atomic(at['durability']))]
+        if 'invincible' in at:
+            rows += [
+                ('MNG: Invincible (Including Ice Water)', '生命不减（含冰水）', patch(at['invincible'])),
+                ('MNG: Infinite Stamina', '无限耐力', patch(at['stamina'])),
+                ('MNG: Infinite Arrows', '箭矢不减', patch(at['arrows'])),
+            ]
+        return rows
     life_guard = mov(E, F) + load(E, 0x18) + if_regs(8, EQ, E, D)   # the life component belongs to the actor
     rows = [
         ('MacNativeGames', 'MacNativeGames 自带', []),
@@ -312,7 +327,8 @@ def header():
              '#pragma once', '']
     tk2, botw190, bw2, v143 = BUILDS['tk2'], BUILDS['botw190'], BUILDS['bw2'], BUILDS['v143']
     assert [n for n, _, _ in cheats(tk2)] == [n for n, _, _ in cheats(v143)]
-    assert [n for n, _, _ in cheats(bw2)] == [n for n, _, _ in cheats(botw190)]
+    bw2_names = [n for n, _, _ in cheats(bw2)]
+    assert bw2_names == [n for n, _, _ in cheats(botw190)][:len(bw2_names)]
     for k, at in enumerate((tk2, botw190, bw2, v143)):
         lines += [f'#{"elif" if k else "if"} defined({at["define"]})' if at['define'] else '#else',
                   f'#define MNG_CHEATS_BID "{at["bid"]}"',
@@ -322,7 +338,8 @@ def header():
         lines[-1] += ';'
     lines += ['#endif', '/* Their Chinese names (shown when the UI is Chinese). */',
               'static const struct { const char *name, *zh; } mng_cheat_names_zh[] = {']
-    lines += [f'#if defined({botw190["define"]}) || defined({bw2["define"]})'] + [f'    {{{c_string(n)}, {c_string(z)}}},' for n, z, _ in cheats(botw190)]
+    lines += [f'#if defined({botw190["define"]})'] + [f'    {{{c_string(n)}, {c_string(z)}}},' for n, z, _ in cheats(botw190)]
+    lines += [f'#elif defined({bw2["define"]})'] + [f'    {{{c_string(n)}, {c_string(z)}}},' for n, z, _ in cheats(bw2)]
     lines += ['#else'] + [f'    {{{c_string(n)}, {c_string(z)}}},' for n, z, _ in cheats()] + ['#endif']
     lines += ['};', '']
     return '\n'.join(lines)
