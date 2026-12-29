@@ -17,22 +17,30 @@ static float aspect_requested(void) {   /* TOTK's parser (aspect_math.h); "displ
     return (float)a;
 }
 static void botw_aspect_word(int on) { float v = on ? g_uw_wide : 0.0f; uint32_t b; memcpy(&b, &v, 4); if (g_uw_word) atomic_store(g_uw_word, b); }
-static _Atomic uint32_t g_uw_view_bits;  /* runtime_aspect_view, below (float bits) */
-static float botw_view_ratio(void) { uint32_t b = atomic_load(&g_uw_view_bits); float v; memcpy(&v, &b, 4); return v; }
+static _Atomic uint32_t g_uw_view_bits;  /* runtime_aspect_view (main thread) -> botw_aspect_sync_view (install/present thread) */
+static uint32_t g_uw_applied_view_bits;  /* last view ratio bits consumed by install/present thread (single-owner) */
 static void botw_aspect_phone(float a);
+static void botw_aspect_sync_view(void) {
+    uint32_t bits = atomic_load_explicit(&g_uw_view_bits, memory_order_acquire);
+    if (!bits || bits == g_uw_applied_view_bits) return;
+    g_uw_applied_view_bits = bits;
+    float view; memcpy(&view, &bits, 4);
+    if (view > 0) botw_aspect_phone(view);
+}
 static void botw_aspect_install(Module *m) {
     float start = aspect_requested();
     int on = start != 0 && !aspect_near(start, ASPECT_GAME);
     g_uw_wide = on ? start : (float)ASPECT_WIDE; g_uw_start = on ? start : 0;
+    g_uw_applied_view_bits = 0;
     botw_aspect_writer(m);
     atomic_store(&g_uw_on, on); botw_aspect_word(on);
     g_uw_main = m->base;
     fprintf(stderr, "[botw] ultrawide: the settings panel picks 16:9 / 16:10 / 21:9 / 32:9, starts %s (%.4f)\n", on ? "wide" : "at 16:9", g_uw_wide);
-    float view = botw_view_ratio();
-    if (view > 0) botw_aspect_phone(view);   /* the phone's screen was reported first */
+    botw_aspect_sync_view();   /* consume any screen shape reported before install */
 }
 static void botw_aspect_apply(void) {
     if (!g_uw_main) return;
+    botw_aspect_sync_view();   /* consume latest UIKit/visionOS drawable shape on the present thread */
     uint64_t s; memcpy(&s, g_uw_main + UW_CAMERA_SINGLETON, 8);
     if (!s) { static int told; if (atomic_load(&g_uw_on) && !told++) fprintf(stderr, "[botw] ultrawide: the main camera is not made yet\n"); return; }   /* the camera singleton is not made yet */
     uint8_t *proj = (uint8_t *)(uintptr_t)(s + 0x38);
@@ -101,6 +109,5 @@ static void botw_aspect_phone(float a) {
 void runtime_aspect_view(double w, double h) {
     if (!(w > 0 && h > 0)) return;
     float a = (float)(w / h); uint32_t b; memcpy(&b, &a, 4);
-    atomic_store(&g_uw_view_bits, b);
-    if (g_uw_main) botw_aspect_phone(a);
+    atomic_store_explicit(&g_uw_view_bits, b, memory_order_release);
 }

@@ -123,12 +123,14 @@ class IosNs1MemThermalSourceTests(unittest.TestCase):
         self.assertIn('dm_thermal_now()', tick)
         self.assertIn('THERMAL_SAMPLE_NS', tick)
         self.assertIn('pthread_mutex_lock(&g_thermal_mu);', tick)
+        self.assertIn('uint64_t cur = now_ns();', tick)
+        self.assertIn('cur < prev_sample || cur - prev_sample < THERMAL_SAMPLE_NS', tick)
         self.assertIn('pthread_mutex_unlock(&g_thermal_mu);', tick)
         self.assertIn('[thermal] state', tick)
         self.assertIn('[thermal] recovered', tick)
 
         hold = function_body(self.hle_nvn, 'static int game_hold_fps(void) {')
-        self.assertIn('apply_thermal_ceiling(rate, atomic_load(&g_thermal_cap))', hold)
+        self.assertIn('apply_thermal_ceiling(rate, g_hz, atomic_load(&g_thermal_cap))', hold)
         # Does not mutate user's g_fps_lock
         self.assertNotIn('g_fps_lock', hold)
 
@@ -216,18 +218,22 @@ int main(void) {{
     thermal_guard_state m = {{-1, 0, 0, 0}};
     assert(thermal_guard_step(&m, -1, 100 * SEC, 120, &rec) == 0 && !rec);
 
-    /* 8. User cap precedence: never overrides a lower user cap */
-    assert(apply_thermal_ceiling(0, 0) == 0);
-    assert(apply_thermal_ceiling(0, 40) == 40);
-    assert(apply_thermal_ceiling(0, 30) == 30);
-    assert(apply_thermal_ceiling(60, 40) == 40);
-    assert(apply_thermal_ceiling(120, 40) == 40);
-    assert(apply_thermal_ceiling(60, 30) == 30);
-    assert(apply_thermal_ceiling(40, 30) == 30);
-    assert(apply_thermal_ceiling(30, 40) == 30);
-    assert(apply_thermal_ceiling(30, 30) == 30);
-    assert(apply_thermal_ceiling(24, 30) == 24);
-    assert(apply_thermal_ceiling(30, 0) == 30);
+    /* 8. User cap & clock ceiling precedence: never overrides a lower user cap or lower g_hz */
+    assert(apply_thermal_ceiling(0, 120, 0) == 0);
+    assert(apply_thermal_ceiling(0, 120, 40) == 40);
+    assert(apply_thermal_ceiling(0, 120, 30) == 30);
+    assert(apply_thermal_ceiling(0, 30, 40) == 0);   /* TOTK_UNCAPPED_HZ=30 must not be raised to 40 */
+    assert(apply_thermal_ceiling(0, 40, 40) == 0);
+    assert(apply_thermal_ceiling(0, 40, 30) == 30);
+    assert(apply_thermal_ceiling(0, 0, 40) == 40);
+    assert(apply_thermal_ceiling(60, 120, 40) == 40);
+    assert(apply_thermal_ceiling(120, 120, 40) == 40);
+    assert(apply_thermal_ceiling(60, 120, 30) == 30);
+    assert(apply_thermal_ceiling(40, 120, 30) == 30);
+    assert(apply_thermal_ceiling(30, 120, 40) == 30);
+    assert(apply_thermal_ceiling(30, 120, 30) == 30);
+    assert(apply_thermal_ceiling(24, 120, 30) == 24);
+    assert(apply_thermal_ceiling(30, 120, 0) == 30);
 
     /* 9. State names */
     assert(strcmp(thermal_state_name(0), "nominal") == 0);

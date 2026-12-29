@@ -1353,6 +1353,8 @@ void runtime_fov_scale_set(double k) {   /* the settings panel: at once (the cam
     fprintf(stderr, "[botw] fovscale: field of view x%g (the game's vertical FOV now %.1f degrees; %.1f with it, computed)\n", k,
             now * 57.29578f, fov_result(now, f) * 57.29578f);
 }
+#endif
+#ifdef GAME_BOTW190
 /* Breath of the Wild 1.9.0 RX-safe iOS build-time toggleable built-in cheats (botw190_ios_cheats.h):
    installed only during iOS export (TOTK_EXPORT_IOS) and verified on device (CODE_PATCHED_AT_BUILD), so macOS keeps
    its retail words untouched for runtime/cheats.c and TOTK_PCHTXT. Runtime toggling updates only the atomic 32-bit

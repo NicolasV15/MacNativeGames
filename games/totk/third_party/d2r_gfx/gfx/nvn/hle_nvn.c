@@ -3591,9 +3591,11 @@ static int thermal_guard_step(thermal_guard_state *s, int state, uint64_t now, i
     }
     return thermal_guard_ceiling_for(s->active_level, display_hz);
 }
-static int apply_thermal_ceiling(int base_fps, int therm_fps) {
-    if (therm_fps > 0 && (!base_fps || therm_fps < base_fps)) return therm_fps;
-    return base_fps;
+static int apply_thermal_ceiling(int base_fps, int clock_hz, int therm_fps) {
+    if (therm_fps <= 0) return base_fps;
+    if (base_fps > 0) return therm_fps < base_fps ? therm_fps : base_fps;
+    if (clock_hz > 0 && therm_fps >= clock_hz) return 0;
+    return therm_fps;
 }
 static thermal_guard_state g_thermal_guard = {-1, 0, 0, 0};
 static pthread_mutex_t g_thermal_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -3603,14 +3605,15 @@ static _Atomic int g_thermal_cap = 0;
 static void thermal_guard_tick(uint64_t now) {
     if (!thermal_guard_enabled()) { atomic_store(&g_thermal_cap, 0); return; }
     uint64_t prev_sample = atomic_load_explicit(&g_thermal_last_sample_ns, memory_order_relaxed);
-    if (prev_sample && now >= prev_sample && now - prev_sample < THERMAL_SAMPLE_NS) return;
+    if (prev_sample && (now < prev_sample || now - prev_sample < THERMAL_SAMPLE_NS)) return;
     pthread_mutex_lock(&g_thermal_mu);
+    uint64_t cur = now_ns();
     prev_sample = atomic_load_explicit(&g_thermal_last_sample_ns, memory_order_relaxed);
-    if (prev_sample && now >= prev_sample && now - prev_sample < THERMAL_SAMPLE_NS) {
+    if (prev_sample && (cur < prev_sample || cur - prev_sample < THERMAL_SAMPLE_NS)) {
         pthread_mutex_unlock(&g_thermal_mu);
         return;
     }
-    atomic_store_explicit(&g_thermal_last_sample_ns, now ? now : 1ull, memory_order_relaxed);
+    atomic_store_explicit(&g_thermal_last_sample_ns, cur ? cur : 1ull, memory_order_relaxed);
     int state = dm_thermal_now();
     if (state < 0) {
         atomic_store(&g_thermal_cap, 0);
@@ -3620,7 +3623,7 @@ static void thermal_guard_tick(uint64_t now) {
     int hz = g_paced_hz > 0 ? g_paced_hz : mtl_display_hz();
     int prev_state = g_thermal_guard.last_state;
     int recovered = 0;
-    int cap = thermal_guard_step(&g_thermal_guard, state, now, hz, &recovered);
+    int cap = thermal_guard_step(&g_thermal_guard, state, cur, hz, &recovered);
     g_thermal_guard.last_state = state;
     atomic_store(&g_thermal_cap, cap);
     pthread_mutex_unlock(&g_thermal_mu);
@@ -3635,10 +3638,8 @@ static void thermal_guard_tick(uint64_t now) {
         LOG("[thermal] recovered after >=5s at <=fair (%s): ceiling released", thermal_state_name(state));
     }
 }
-/* The rate the game is held at now (0: not held): a cutscene's own rate first (runtime_cutscene_fps), then 30 for a movie or
-   the phone's hold, then 30 / 40 / 50 / 60 for interpolation 30+30 / 40+40 / 50+50 / 60+60, else the frame lock,
-   bounded above by TOTK_THERMAL_GUARD without overriding a lower user cap. */
-static int game_hold_fps(void) {
+/* Base held rate before TOTK_THERMAL_GUARD (0: not explicitly held). */
+static int game_base_hold_fps(void) {
     int cut = runtime_cutscene_fps();
     if (cut > 0) return cut;
     int rate = 0;
@@ -3652,7 +3653,15 @@ static int game_hold_fps(void) {
        needs two refreshes per game frame even with TOTK_UNCAPPED=0. */
     if (rate > 60 || (!rate && !g_uncapped && g_hz == 60 && g_paced_hz > 60)) rate = 60;
 #endif
-    if (thermal_guard_enabled()) rate = apply_thermal_ceiling(rate, atomic_load(&g_thermal_cap));
+    return rate;
+}
+/* The rate the game is held at now (0: not held): a cutscene's own rate first (runtime_cutscene_fps), then 30 for a movie or
+   the phone's hold, then 30 / 40 / 50 / 60 for interpolation 30+30 / 40+40 / 50+50 / 60+60, else the frame lock,
+   bounded above by TOTK_THERMAL_GUARD without overriding a lower user cap or lower g_hz clock ceiling. */
+static int game_hold_fps(void) {
+    int rate = game_base_hold_fps();
+    if (runtime_cutscene_fps() > 0) return rate;
+    if (thermal_guard_enabled()) rate = apply_thermal_ceiling(rate, g_hz, atomic_load(&g_thermal_cap));
     return rate;
 }
 /* The leaderboard's pacing (runtime/board_upload.h): interp is the interpolation mode as the game's held rate (1: on
@@ -4143,9 +4152,16 @@ static unsigned present_ticks(const win_t *o) {   /* display ticks per game fram
        lock): hz / rate ticks (50 at 100 Hz: 2; where the rate does not divide the display's, the own clock paces,
        mfx_own_clock). Held here and not only by the game's controller, because the code carries the 60 FPS patch (the
        controller may choose 1); the real-time frame step keeps game speed right. Uncapped interpolation paces as uncapped. */
+    int base_hold = game_base_hold_fps();
     int hold = game_hold_fps();
-    if (hold) { int hz = g_paced_hz > 0 ? g_paced_hz : 60; return (unsigned)(hz >= hold * 3 / 2 ? (hz + hold / 2) / hold : 1); }
-    return g_display_mode || (uncapped_now() && !dm_detclock_enabled() && uncapped_interval_on()) || o->interval <= 0 ? 1u : (unsigned)o->interval;
+    unsigned unheld = g_display_mode || (g_uncapped && !base_hold && (mfx_enabled() == MFX_OFF || mfx_enabled() == MFX_MAX) && !dm_detclock_enabled() && uncapped_interval_on()) || o->interval <= 0 ? 1u : (unsigned)o->interval;
+    if (hold) {
+        int hz = g_paced_hz > 0 ? g_paced_hz : 60;
+        unsigned t = (unsigned)(hz >= hold * 3 / 2 ? (hz + hold / 2) / hold : 1);
+        if (!base_hold && unheld > t) return unheld;   /* thermal ceiling never shortens an already longer game interval */
+        return t;
+    }
+    return unheld;
 }
 static uint64_t present_period(const win_t *o) {
     unsigned itv = present_ticks(o); int m = mfx_enabled(), hz = g_uncapped && !uncapped_now() ? g_paced_hz : g_hz;
@@ -4157,7 +4173,17 @@ static uint64_t present_period(const win_t *o) {
     { static int cut_was; int cut = runtime_cutscene_fps();
       mfx_cutscene(cut > 0);
       if (cut != cut_was) { if (cut) LOG("[nvn] 过场影片：锁 %d 帧（不看锁帧、补帧设置）", cut); else LOG("[nvn] 过场影片结束：回到设置的帧率"); cut_was = cut; } }
-    { int hold = game_hold_fps(); if (hold) return 1000000000ull / (uint64_t)hold; }   /* exactly the held rate, by display ticks or by our own clock */
+    { int base_hold = game_base_hold_fps(), hold = game_hold_fps();
+      if (hold) {
+          uint64_t hp = 1000000000ull / (uint64_t)hold;
+          if (!base_hold && g_hz > 0) {
+              unsigned unheld_itv = g_display_mode || (g_uncapped && (m == MFX_OFF || m == MFX_MAX) && !dm_detclock_enabled() && uncapped_interval_on()) || o->interval <= 0 ? 1u : (unsigned)o->interval;
+              uint64_t bp = (uint64_t)unheld_itv * 1000000000ull / (uint64_t)g_hz;
+              if (bp > hp) return bp;   /* thermal ceiling never speeds up a slower non-held clock/interval */
+          }
+          return hp;
+      }
+    }   /* exactly the held rate, by display ticks or by our own clock */
     return hz > 0 ? (uint64_t)itv * 1000000000ull / (uint64_t)hz : 0;
 }
 /* TOTK_STATE_REPORTING (totk_state_report.m): this frame's cap as the pacing applies it (present_ticks / present_period):

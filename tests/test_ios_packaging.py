@@ -883,20 +883,32 @@ int main(void) {
     botw_aspect_apply();
     assert(fabsf(runtime_aspect_now() - iphone) < 1e-4f);
 
-    /* Case 2: visionOS window resized back to 16:9 must clear wide slot and return 0. */
+    /* Case 2: visionOS window resized back to 16:9 must clear wide slot on next present and return 0. */
     runtime_aspect_view(1920, 1080);
+    botw_aspect_apply();
     assert(slot_ratio() == 0.0f);
     assert(runtime_aspect_now() == 0.0f);
 
     /* Case 3: visionOS window resized wide again (21:9), then narrower (iPad 4:3). */
     runtime_aspect_view(2520, 1080);
     float wide219 = 2520.0f / 1080.0f;
+    botw_aspect_apply();
     assert(fabsf(slot_ratio() - wide219) < 1e-4f);
     assert(runtime_aspect_now() == 0.0f);  /* waits for camera to adopt new ratio */
     memcpy(cam + 0x38 + 0xb0, &wide219, 4);
     botw_aspect_apply();
     assert(fabsf(runtime_aspect_now() - wide219) < 1e-4f);
     runtime_aspect_view(2360, 1640);
+    botw_aspect_apply();
+    assert(slot_ratio() == 0.0f);
+    assert(runtime_aspect_now() == 0.0f);
+
+    /* Case 3b: main-thread view change to 16:9 after wide install is never lost on present. */
+    runtime_aspect_view(2532, 1170);
+    botw_aspect_install(&m);
+    assert(fabsf(slot_ratio() - iphone) < 1e-4f);
+    runtime_aspect_view(1920, 1080);
+    botw_aspect_apply();
     assert(slot_ratio() == 0.0f);
     assert(runtime_aspect_now() == 0.0f);
 
