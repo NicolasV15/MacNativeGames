@@ -87,7 +87,7 @@ class OotIosMipDrop(unittest.TestCase):
         self.assertNotEqual(wire, -1)
         self.assertLess(wire, join, 'wired before it joins the set')
         self.assertIn('#if NVN_FILE_WIRE', add[:wire])
-        self.assertIn('#if TARGET_OS_IPHONE && defined(GAME_OOT)\n#define NVN_FILE_WIRE 1', self.src)
+        self.assertIn('#if TARGET_OS_IPHONE && (defined(GAME_OOT) || defined(GAME_TOTK_RT))\n#define NVN_FILE_WIRE 1', self.src)
         commit = function_body(self.src, 'static void res_commit(void) {')
         self.assertLess(commit.find('[g_res commit]'), commit.find('munlock('), 'given back only after the commit')
         self.assertIn('mlock((void *)lo, hi - lo)', function_body(self.src, 'static void file_wire(id<MTLResource> r) {'))
@@ -98,7 +98,7 @@ class OotIosMipDrop(unittest.TestCase):
         "超过上限的 95% 才行"); the Mac never asks."""
         cap = function_body(self.src, 'static uint64_t res_over_working_set(void) {')
         ios, mac = cap.split('#else', 1)
-        self.assertIn('#if TARGET_OS_IPHONE && defined(GAME_OOT)', ios)
+        self.assertIn('#if TARGET_OS_IPHONE && (defined(GAME_OOT) || defined(GAME_TOTK_RT))', ios)
         self.assertIn('strtoull(e, NULL, 10) : 95;', ios)
         self.assertIn('recommendedMaxWorkingSetSize', ios)
         self.assertIn('g_res_live_bytes', ios)
@@ -111,7 +111,7 @@ class OotIosMipDrop(unittest.TestCase):
         Time keeps at most TOTK_PAR_OPEN_MAX archive files open, least recently used closed first. Since 2026-11-16 on
         the Mac too (each open archive kept about 116 KB of Metal's heap, 452 MB for 3,878 files)."""
         par = (NVN / 'totk_pipeline_archive.h').read_text()
-        self.assertIn('#if defined(GAME_OOT) || defined(GAME_TOTK2) || defined(GAME_BOTW2)\n/* Ocarina of Time: at most TOTK_PAR_OPEN_MAX', par)
+        self.assertIn('#if defined(GAME_OOT) || defined(GAME_TOTK2) || defined(GAME_BOTW2) || (TARGET_OS_IPHONE && defined(GAME_TOTK_RT))\n/* Ocarina of Time: at most TOTK_PAR_OPEN_MAX', par)
         note = function_body(par, 'static void par_open_note(NSString *name) {')
         self.assertIn('[g_par_open removeObjectForKey:old];', note)
         get = function_body(par, 'static id<MTLBinaryArchive> par_archive_for(id<MTLDevice> dev, NSString *key) {')
@@ -120,7 +120,7 @@ class OotIosMipDrop(unittest.TestCase):
 
     def test_ios_warm_up_uses_several_threads(self):
         warm = function_body(self.src, 'static int warm_threads(void) {')
-        oot = warm[warm.index('#if TARGET_OS_IPHONE && defined(GAME_OOT)'):warm.index('#elif TARGET_OS_IPHONE')]
+        oot = warm[warm.index('#if TARGET_OS_IPHONE && (defined(GAME_OOT) || defined(GAME_TOTK_RT))'):warm.index('#elif TARGET_OS_IPHONE')]
         self.assertIn('activeProcessorCount - 2; if (d > 4) d = 4;', oot)
         self.assertIn('int d = 1;', warm[warm.index('#elif TARGET_OS_IPHONE'):], 'every other game keeps one thread on iOS')
 

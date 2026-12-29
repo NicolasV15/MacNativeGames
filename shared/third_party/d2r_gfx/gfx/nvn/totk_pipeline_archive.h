@@ -758,7 +758,7 @@ static void par_open_dir(id<MTLDevice> dev) {
 #else
 #if defined(GAME_SSBU) || defined(GAME_TMNT)
 #else
-#if defined(GAME_OOT) || defined(GAME_TOTK2) || defined(GAME_BOTW2)
+#if defined(GAME_OOT) || defined(GAME_TOTK2) || defined(GAME_BOTW2) || (TARGET_OS_IPHONE && defined(GAME_TOTK_RT))
 /* Ocarina of Time: at most TOTK_PAR_OPEN_MAX (256) archive files stay open, least recently used out first; 0 keeps every
    one (A/B). iOS: an open archive keeps its file mapped, one vnode each, and the iPad (A16) has about 11,400 for the whole
    device: with the device archive at one file per pipeline (19,750 files, 2026-11-13) the warm-up kept every one open and
@@ -772,7 +772,11 @@ static void par_open_dir(id<MTLDevice> dev) {
    holds a vnode there. TOTK_PAR_CLOSE=0 keeps every file (A/B). */
 static NSMutableArray<NSString *> *g_par_open_lru; static uint64_t g_par_open_closed;
 #if defined(GAME_TOTK2) || defined(GAME_BOTW2)
+#if TARGET_OS_IPHONE
+static int g_par_lru_live = 1;   // iOS vnode cap (~11,400 system-wide): keep open-archive LRU active during warm-up too
+#else
 static int g_par_lru_live;   // set by par_close_all; under g_par_mu
+#endif
 static int par_close_off(void) { const char *e = getenv("TOTK_PAR_CLOSE"); return e && !strcmp(e, "0"); }
 #endif
 static void par_open_note(NSString *name) {

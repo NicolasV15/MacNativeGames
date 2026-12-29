@@ -499,7 +499,7 @@ static int res_on_heap(id r) {
     id<MTLTexture> t = r; while (t.parentTexture) t = t.parentTexture;
     return t.heap != nil;
 }
-#if TARGET_OS_IPHONE && defined(GAME_OOT)
+#if TARGET_OS_IPHONE && (defined(GAME_OOT) || defined(GAME_TOTK_RT))
 #define NVN_FILE_WIRE 1
 #else
 #define NVN_FILE_WIRE 0
@@ -9928,7 +9928,7 @@ static uint64_t evict_available(void) {
    2026-11-10). Only the textures' copies can go; pools stay (the raw pool table needs them). TOTK_RES_CAP_PCT=<n> moves
    the 95 %, 0 turns the rule off. The Mac never asks (mode 1 is iOS only); the other games do not either yet. */
 static uint64_t res_over_working_set(void) {
-#if TARGET_OS_IPHONE && defined(GAME_OOT)   // Ocarina of Time only for now; the other games keep the allowance rule alone
+#if TARGET_OS_IPHONE && (defined(GAME_OOT) || defined(GAME_TOTK_RT))
     static uint64_t cap, back; static int init;
     if (!init) {
         init = 1; const char *e = getenv("TOTK_RES_CAP_PCT"); const uint64_t pct = e && *e ? strtoull(e, NULL, 10) : 95;
@@ -12983,10 +12983,9 @@ static int warm_threads(void) {
     static int n; static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *e = getenv("TOTK_WARM_THREADS");
-#if TARGET_OS_IPHONE && defined(GAME_OOT)
-        /* Ocarina of Time on iOS warms about 20,000 listed pipelines before the title (user 2026-11-13: keep the
-           warm-up before the title, make it faster): taking each from the device archive still costs the driver
-           its link, so they go on the cores the game does not use yet, as on the Mac (cores minus 2, at most 4). */
+#if TARGET_OS_IPHONE && (defined(GAME_OOT) || defined(GAME_TOTK_RT))
+        /* Ocarina of Time & Zelda on iOS warm listed pipelines before the title: taking each from the device archive
+           still costs the driver its link, so they go on the cores the game does not use yet (cores minus 2, max 4). */
         int d = (int)NSProcessInfo.processInfo.activeProcessorCount - 2; if (d > 4) d = 4; if (d < 1) d = 1;
 #elif TARGET_OS_IPHONE
         int d = 1;
@@ -24258,16 +24257,16 @@ static _Atomic uint64_t g_drawable_ns;   // 出图里等 nextDrawable 的累计�
 uint64_t mtl_drawable_ns_take(void) { return atomic_exchange(&g_drawable_ns, 0); }
 // 有窗口时屏幕的最高刷新率（Hz）；无窗口返回 0。Mac 用 CoreGraphics 显示模式（线程安全的 C 接口，出图配置在游戏线程上读）
 // Maximum refresh rate (Hz) of the screen when there is a window; returns 0 without a window. Mac uses CoreGraphics display modes (thread-safe C interface; the present configuration is read on the game thread)
-#if !TARGET_OS_OSX
-int front_display_link_hz(void);   /* runtime/frontend_ios.m */
-int mtl_display_hz(void);
-int mtl_display_holds_any(void) { return mtl_display_hz() == 120; }   /* ProMotion 120 Hz on iPhone Pro / iPad Pro */
-#else
+#if TARGET_OS_OSX
 /* runtime/frontend.m: the refresh rate of the display the window is on (after PR #257). This weak default (0: ask for
    the main display) is what builds without the Mac frontend link, such as probes; frontend.m's definition replaces it. */
 __attribute__((weak)) int front_display_hz(void) { return 0; }
 __attribute__((weak)) int front_display_holds_80(void) { return 0; }   // runtime/frontend.m: the window's display can show a picture for 12.5 ms
 int mtl_display_holds_any(void) { return front_display_holds_80() && mtl_display_hz() == 120; }   // ProMotion: a picture lasts any number of 1/240 s from 8.3 ms up
+#else
+int front_display_link_hz(void);   /* runtime/frontend_ios.m */
+int mtl_display_hz(void);
+int mtl_display_holds_any(void) { return mtl_display_hz() == 120; }   /* ProMotion 120 Hz on iPhone Pro / iPad Pro */
 #endif
 /* The leaderboard's picture settings (runtime/board_upload.h): the resolutions and MetalFX upscale as the FPS box shows
    them now (fps_overlay's draw below); 0 for a size not known yet. */
