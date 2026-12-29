@@ -59,6 +59,7 @@ int pp_profile_picture(pp_profile p, pp_picture *out) {
 static unsigned canvas_w(const pp_picture *p) { return p->mode == PP_DOCKED ? 1920 : 1280; }
 static int is_totk(pp_game g) { return g == PP_GAME_TOTK || g == PP_GAME_TOTK_OLD; }   /* every Switch 1 Tears of the Kingdom version */
 static int is_ns2_zelda(pp_game g) { return g == PP_GAME_TK2 || g == PP_GAME_BW2; }
+static int has_aspect_toggle(pp_game g) { return is_totk(g) || g == PP_GAME_BOTW || is_ns2_zelda(g); }
 unsigned pp_scene_limit(const pp_picture *p, pp_game g) {
     if (g == PP_GAME_ACNH || g == PP_GAME_ODYSSEY) return canvas_w(p);   /* the game draws its own scene: no size to choose */
     if (is_ns2_zelda(g)) return p->mode == PP_DOCKED ? 2560 : 1920;      /* NS2 Zelda own heaps hold up to 2560x1440 */
@@ -111,7 +112,7 @@ void pp_env_build(const pp_picture *p, pp_metalfx m, pp_game g, pp_env *out) {
     put(out, "TOTK_TAA", p->taa ? "1" : "0");
     put(out, "TOTK_PHONE_FPS", p->fps == 30 ? "30" : NULL);
     put(out, "DM_PRESENT_HZ", p->fps == 60 && p->present_60 ? "60" : NULL);
-    put(out, "TOTK_ASPECT", (is_totk(g) || is_ns2_zelda(g)) && p->aspect_169 ? "0" : NULL);
+    put(out, "TOTK_ASPECT", has_aspect_toggle(g) && p->aspect_169 ? "0" : NULL);
     put(out, "TOTK_IOS_MAX_HZ", (p->fps == 40 || p->fps == 120) ? "120" : NULL);
     put(out, "TOTK_FPS_LOCK", p->fps == 40 ? "40" : NULL);
 }
@@ -132,6 +133,6 @@ void pp_migrate(const pp_old *old, pp_game g, pp_picture *custom, pp_metalfx *mf
         p.scene_w = old->docked ? (is(old->docked_scene, "1920x1080") ? 1920 : 1600) : old->totk_old && is_totk(g) ? 1280 : 960;
         p.fps = is(old->phone_fps, "30") ? 30 : 60;
     }
-    p.aspect_169 = is_totk(g) && (is(old->aspect, "0") || is(old->aspect, "16:9"));
+    p.aspect_169 = has_aspect_toggle(g) && (is(old->aspect, "0") || is(old->aspect, "16:9"));
     *custom = p;
 }

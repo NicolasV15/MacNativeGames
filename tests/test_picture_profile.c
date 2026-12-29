@@ -111,10 +111,17 @@ static void handheld_scene_above_canvas_env(void) {
     want(&e, "TOTK_RENDER_RES", "1280x720", "BotW handheld 1920x1080 asked");
 }
 
-static void aspect_only_totk(void) {
+static void aspect_zelda_games(void) {
     pp_picture p = {PP_HANDHELD, 0, 0, 60, 1, 0}; pp_env e;
     pp_env_build(&p, PP_MFX_OFF, PP_GAME_TOTK, &e); want(&e, "TOTK_ASPECT", "0", "TotK 16:9");
-    pp_env_build(&p, PP_MFX_OFF, PP_GAME_BOTW, &e); want(&e, "TOTK_ASPECT", "(unset)", "BotW has no aspect row (ultrawide)");
+    pp_env_build(&p, PP_MFX_OFF, PP_GAME_BOTW, &e); want(&e, "TOTK_ASPECT", "0", "BotW 16:9");
+    pp_env_build(&p, PP_MFX_OFF, PP_GAME_TK2, &e);  want(&e, "TOTK_ASPECT", "0", "TK2 16:9");
+    pp_env_build(&p, PP_MFX_OFF, PP_GAME_BW2, &e);  want(&e, "TOTK_ASPECT", "0", "BW2 16:9");
+    p.aspect_169 = 0;
+    pp_env_build(&p, PP_MFX_OFF, PP_GAME_TOTK, &e); want(&e, "TOTK_ASPECT", "(unset)", "TotK Fill");
+    pp_env_build(&p, PP_MFX_OFF, PP_GAME_BOTW, &e); want(&e, "TOTK_ASPECT", "(unset)", "BotW Fill");
+    pp_env_build(&p, PP_MFX_OFF, PP_GAME_TK2, &e);  want(&e, "TOTK_ASPECT", "(unset)", "TK2 Fill");
+    pp_env_build(&p, PP_MFX_OFF, PP_GAME_BW2, &e);  want(&e, "TOTK_ASPECT", "(unset)", "BW2 Fill");
 }
 
 /* Review focus 5: stored values the app does not know fall back instead of reaching the runtime. */
@@ -193,7 +200,11 @@ static void migration(void) {
                  (pp_picture){PP_HANDHELD, 1280, 0, 60, 0, 0}, PP_MFX_OFF);
     migrate_case("migrate_mfx_and_taa", (pp_old){.mfx_upscale = 1, .taa = 1, .aspect = "16:9"}, PP_GAME_TOTK,
                  (pp_picture){PP_HANDHELD, 960, 1, 60, 1, 0}, PP_MFX_SCENE);
-    migrate_case("migrate_botw_aspect_ignored", (pp_old){.aspect = "0"}, PP_GAME_BOTW,
+    migrate_case("migrate_botw_aspect_0", (pp_old){.aspect = "0"}, PP_GAME_BOTW,
+                 (pp_picture){PP_HANDHELD, 960, 0, 60, 1, 0}, PP_MFX_OFF);
+    migrate_case("migrate_botw_aspect_169", (pp_old){.aspect = "16:9"}, PP_GAME_BOTW,
+                 (pp_picture){PP_HANDHELD, 960, 0, 60, 1, 0}, PP_MFX_OFF);
+    migrate_case("migrate_botw_aspect_fill", (pp_old){.aspect = ""}, PP_GAME_BOTW,
                  (pp_picture){PP_HANDHELD, 960, 0, 60, 0, 0}, PP_MFX_OFF);
 }
 
@@ -280,7 +291,7 @@ int main(int argc, char **argv) {
     env_economy_botw_scene_mfx();
     env_economy_screen_mfx();
     handheld_scene_above_canvas_env();
-    aspect_only_totk();
+    aspect_zelda_games();
     garbage_values_fall_back();
     migration();
     present_60_and_old_totk_scene();

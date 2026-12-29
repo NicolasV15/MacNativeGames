@@ -823,5 +823,110 @@ int main(int argc, char **argv) {{
                 self.assertEqual(remote['romfs.sha256'], (new_sha + '\n').encode())
 
 
+class BotwNs1VisionOSAndAspect(unittest.TestCase):
+    """NS1 Breath of the Wild (botw160/botw190) native visionOS packaging parity and iOS/visionOS aspect ratio handling."""
+
+    def test_botw_ns1_visionos_unblocked_and_wired_like_totk(self):
+        build_ipa_src = (TOOLS / 'build_ipa.py').read_text()
+        self.assertNotIn("if vision and a.version.startswith('botw'):", build_ipa_src)
+        self.assertNotIn('native visionOS builds currently support Tears of the Kingdom only', build_ipa_src)
+        root = TOOLS.parents[3]
+        build_app_src = (root / 'build_app.py').read_text()
+        botw_block = build_app_src[build_app_src.index("    if which == 'botw':"):build_app_src.index('    if not update:   # before the disk space is checked:')]
+        self.assertNotIn('Breath of the Wild has no native Vision Pro build yet', botw_block)
+        self.assertIn('out = game.parent / f\'{APPS["botw"][0]}.{"ipa" if device_app else "app"}\'', botw_block)
+        self.assertIn("if args.platform == 'ios':   # visionOS keeps the startup shaders only\n                build_device_translator(tree, logs)", botw_block)
+        self.assertIn("'--platform', args.platform", botw_block)
+
+    def test_botw_aspect_ios_and_visionos_resize(self):
+        import shutil, subprocess
+        cc = shutil.which('cc')
+        if not cc:
+            self.skipTest('A C compiler is required')
+        runtime = TOOLS.parents[1] / 'runtime'
+        harness = r"""
+#include <assert.h>
+#include <math.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#undef TARGET_OS_IPHONE
+#define TARGET_OS_IPHONE 1
+typedef struct { uint8_t *base; size_t size; } Module;
+static void runtime_fail(const char *m) { fprintf(stderr, "FAIL: %s\n", m); abort(); }
+#define UW_CAMERA_SINGLETON 0x100
+#define UW_PERSPECTIVE_VTABLE 0x200
+#include "botw_aspect.h"
+static _Atomic uint32_t g_slot;
+static void botw_aspect_writer(Module *m) { (void)m; g_uw_word = &g_slot; }
+static float slot_ratio(void) { uint32_t b = atomic_load(&g_slot); float v; memcpy(&v, &b, 4); return v; }
+int main(void) {
+    uint8_t mem[0x400] = {0};
+    uint8_t cam[0x200] = {0};
+    Module m = { .base = mem, .size = sizeof mem };
+    uint64_t cam_ptr = (uint64_t)(uintptr_t)cam;
+    uint64_t vt = (uint64_t)(uintptr_t)(mem + UW_PERSPECTIVE_VTABLE);
+    memcpy(mem + UW_CAMERA_SINGLETON, &cam_ptr, 8);
+    memcpy(cam + 0x38, &vt, 8);
+    float game = 16.0f / 9.0f;
+    memcpy(cam + 0x38 + 0xb0, &game, 4);
+
+    /* Case 1: iPhone screen (2.16) reported before install, Fill (TOTK_ASPECT unset). */
+    unsetenv("TOTK_ASPECT");
+    runtime_aspect_view(2532, 1170);
+    botw_aspect_install(&m);
+    float iphone = 2532.0f / 1170.0f;
+    assert(fabsf(slot_ratio() - iphone) < 1e-4f);
+    memcpy(cam + 0x38 + 0xb0, &iphone, 4);
+    botw_aspect_apply();
+    assert(fabsf(runtime_aspect_now() - iphone) < 1e-4f);
+
+    /* Case 2: visionOS window resized back to 16:9 must clear wide slot and return 0. */
+    runtime_aspect_view(1920, 1080);
+    assert(slot_ratio() == 0.0f);
+    assert(runtime_aspect_now() == 0.0f);
+
+    /* Case 3: visionOS window resized wide again (21:9), then narrower (iPad 4:3). */
+    runtime_aspect_view(2520, 1080);
+    float wide219 = 2520.0f / 1080.0f;
+    assert(fabsf(slot_ratio() - wide219) < 1e-4f);
+    assert(runtime_aspect_now() == 0.0f);  /* waits for camera to adopt new ratio */
+    memcpy(cam + 0x38 + 0xb0, &wide219, 4);
+    botw_aspect_apply();
+    assert(fabsf(runtime_aspect_now() - wide219) < 1e-4f);
+    runtime_aspect_view(2360, 1640);
+    assert(slot_ratio() == 0.0f);
+    assert(runtime_aspect_now() == 0.0f);
+
+    /* Case 4: TOTK_ASPECT=16:9 and TOTK_ASPECT=0 keep 16:9 on a wide iPhone screen. */
+    setenv("TOTK_ASPECT", "16:9", 1);
+    runtime_aspect_view(2532, 1170);
+    botw_aspect_install(&m);
+    assert(slot_ratio() == 0.0f);
+    assert(runtime_aspect_now() == 0.0f);
+
+    setenv("TOTK_ASPECT", "0", 1);
+    runtime_aspect_view(2532, 1170);
+    botw_aspect_install(&m);
+    assert(slot_ratio() == 0.0f);
+    assert(runtime_aspect_now() == 0.0f);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            src = tmp / 'probe_botw_aspect.c'
+            exe = tmp / 'probe_botw_aspect'
+            src.write_text(harness)
+            res = subprocess.run([cc, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
+                                  '-I', str(runtime), str(src), '-o', str(exe)],
+                                 capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            run = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()

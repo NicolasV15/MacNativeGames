@@ -17,15 +17,19 @@ static float aspect_requested(void) {   /* TOTK's parser (aspect_math.h); "displ
     return (float)a;
 }
 static void botw_aspect_word(int on) { float v = on ? g_uw_wide : 0.0f; uint32_t b; memcpy(&b, &v, 4); if (g_uw_word) atomic_store(g_uw_word, b); }
-static float g_uw_view;                  /* runtime_aspect_view, below */
+static _Atomic uint32_t g_uw_view_bits;  /* runtime_aspect_view, below (float bits) */
+static float botw_view_ratio(void) { uint32_t b = atomic_load(&g_uw_view_bits); float v; memcpy(&v, &b, 4); return v; }
 static void botw_aspect_phone(float a);
 static void botw_aspect_install(Module *m) {
     float start = aspect_requested();
-    g_uw_wide = start ? start : (float)ASPECT_WIDE; g_uw_start = start;
-    g_uw_main = m->base; atomic_store(&g_uw_on, start != 0);
-    botw_aspect_writer(m); botw_aspect_word(start != 0);
-    fprintf(stderr, "[botw] ultrawide: the settings panel picks 16:9 / 16:10 / 21:9 / 32:9, starts %s (%.4f)\n", start ? "wide" : "at 16:9", g_uw_wide);
-    if (g_uw_view > 0) botw_aspect_phone(g_uw_view);   /* the phone's screen was reported first */
+    int on = start != 0 && !aspect_near(start, ASPECT_GAME);
+    g_uw_wide = on ? start : (float)ASPECT_WIDE; g_uw_start = on ? start : 0;
+    botw_aspect_writer(m);
+    atomic_store(&g_uw_on, on); botw_aspect_word(on);
+    g_uw_main = m->base;
+    fprintf(stderr, "[botw] ultrawide: the settings panel picks 16:9 / 16:10 / 21:9 / 32:9, starts %s (%.4f)\n", on ? "wide" : "at 16:9", g_uw_wide);
+    float view = botw_view_ratio();
+    if (view > 0) botw_aspect_phone(view);   /* the phone's screen was reported first */
 }
 static void botw_aspect_apply(void) {
     if (!g_uw_main) return;
@@ -79,13 +83,15 @@ int runtime_aspect_auto_available(void) { return 0; }
    iPhone 14) and is on from the start, so the camera draws that view into the 1280x720 canvas, the present widens it over
    the screen and the UI is squeezed back to 16:9 (uw_ui_squeeze). No extra memory. A screen not wider than 16:9 (an iPad)
    keeps the game's 16:9 with bars; TOTK_ASPECT=0 (or 16:9) keeps it everywhere. Mac: the settings panel picks the ratio. */
-/* g_uw_view: the drawable's shape, which may come before the main module is patched (botw_aspect_install takes it then). */
+/* g_uw_view_bits: the drawable's shape, which may come before the main module is patched (botw_aspect_install takes it then). */
 static void botw_aspect_phone(float a) {
 #if TARGET_OS_IPHONE
     const char *e = getenv("TOTK_ASPECT");
     if ((e && (!strcmp(e, "0") || !strcmp(e, "16:9"))) || !(a > 16.0f / 9.0f * 1.01f) || a > 8.0f) {
+        atomic_store(&g_uw_on, 0); atomic_store(&g_uw_effective, 0); botw_aspect_word(0);
         fprintf(stderr, "[botw] screen shape %.4f: the game's 16:9%s\n", a, e && *e ? " (TOTK_ASPECT)" : ""); return;
     }
+    if (!atomic_load(&g_uw_on) || g_uw_wide != a) atomic_store(&g_uw_effective, 0);
     g_uw_wide = a; atomic_store(&g_uw_on, 1); botw_aspect_word(1);
     fprintf(stderr, "[botw] full screen: the camera takes the screen's shape %.4f (TOTK_ASPECT=0: 16:9)\n", a);
 #else
@@ -94,6 +100,7 @@ static void botw_aspect_phone(float a) {
 }
 void runtime_aspect_view(double w, double h) {
     if (!(w > 0 && h > 0)) return;
-    g_uw_view = (float)(w / h);
-    if (g_uw_main) botw_aspect_phone(g_uw_view);
+    float a = (float)(w / h); uint32_t b; memcpy(&b, &a, 4);
+    atomic_store(&g_uw_view_bits, b);
+    if (g_uw_main) botw_aspect_phone(a);
 }

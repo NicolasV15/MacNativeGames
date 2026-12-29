@@ -4324,10 +4324,8 @@ def main(argv):
     if which == 'botw':
         if args.vr and args.platform != 'macos':
             raise BuildError('--vr needs a Mac build')
-        if args.platform == 'visionos':
-            raise BuildError('Breath of the Wild has no native Vision Pro build yet: use --platform macos or ios')
         if not args.out:
-            out = game.parent / f'{APPS["botw"][0]}.{"ipa" if args.platform == "ios" else "app"}'
+            out = game.parent / f'{APPS["botw"][0]}.{"ipa" if device_app else "app"}'
         if fresh_work and not args.work:   # the default work folder of Breath of the Wild, not of Tears of the Kingdom
             shutil.rmtree(work)
         if args.install_mod_romfs:
@@ -4383,9 +4381,10 @@ def main(argv):
         step_binary(tree, game, keys, {**env, 'SHADER_LIST': '../botw/assets/shader_list.tsv'}, logs, version=version, title='01007ef00011e000')
         say(f'4/4 app: assembling {out}')
         if device_app:   # the same IPA tooling as Tears of the Kingdom (ios/tools/build_ipa.py --version botw160 / botw190)
-            build_device_translator(tree, logs)
+            if args.platform == 'ios':   # visionOS keeps the startup shaders only
+                build_device_translator(tree, logs)
             run([py, 'ios/tools/build_ipa.py', '--tree', tree, '--out', out, '--version', version,
-                 '--logs', logs, '--app-name', APPS['botw'][2], '--bundle-id', APPS['botw'][1],
+                 '--logs', logs, '--app-name', APPS['botw'][2], '--bundle-id', APPS['botw'][1], '--platform', args.platform,
                  *(['--image-outside'] if args.ios_game_data == 'documents' else []),
                  *[x for g in args.device_gpu or [] for x in ('--device-gpu', g)]], logs / 'build-ipa.log', cwd=tree, env=env)
             say_device_pipelines(logs)
