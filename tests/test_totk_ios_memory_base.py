@@ -79,7 +79,7 @@ class TotkIosMemoryBase(unittest.TestCase):
         self.assertIn('gf_alias_open(low,high);', alias)
         self.assertIn('gf_alias_zero((void *)(addr+(uint64_t)i*4096))', alias)
 
-        self.assertIn('gf_heap_resized(heap_size,size);heap_size=size;', self.services)
+        self.assertIn('gf_heap_resized(heap_size,size);__atomic_store_n(&heap_size,size,__ATOMIC_RELEASE);', self.services)
         resized = function_body(self.services, 'static void gf_heap_resized(')
         self.assertIn('gf_punch((uintptr_t)heap+now,(uintptr_t)heap+was)', resized)
         self.assertIn('gf_zero(heap+was,', resized)

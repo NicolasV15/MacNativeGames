@@ -132,7 +132,7 @@ class IosDisplayPacingTests(unittest.TestCase):
         nvn = (TOTK / 'third_party/d2r_gfx/gfx/nvn/nvn_mtl.m').read_text()
         self.assertIn('void mtl_mfx_interp_set(int mode) { mfx_set(mode); }', nvn)
         self.assertIn('void mtl_present_hz_refresh(void)', nvn)
-        self.assertIn('g_link_hz_dirty', nvn)
+        self.assertIn('if (nvn_present_hz_refresh) nvn_present_hz_refresh();', nvn)
         hle = (TOTK / 'third_party/d2r_gfx/gfx/nvn/hle_nvn.c').read_text()
         self.assertIn('void nvn_present_hz_refresh(void)', hle)
         self.assertIn('g_cfg_dirty', hle)

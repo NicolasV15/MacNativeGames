@@ -24343,6 +24343,9 @@ int mtl_link_hz(void) {
 #if TARGET_OS_OSX
     return nvn_pair_link_hz(hz, mfx_enabled() == MFX_40 ? 40 : 0, front_display_holds_80());
 #else
+    const char *explicit_hz = getenv("DM_PRESENT_HZ");
+    int e = explicit_hz ? atoi(explicit_hz) : 0;
+    if (e >= 30 && e <= 240 && (hz <= 0 || e < hz)) return e;
     return hz;
 #endif
 }
@@ -25647,14 +25650,14 @@ static void present_again(id<CAMetalDrawable> dr) {   // display-link thread, g_
 static CAMetalDisplayLink *g_link; static CFRunLoopRef g_link_rl; static int g_link_started;
 static int g_link_owns_layer, g_classic_busy;   // 持 g_pq_mu：图层挂着节拍对象期间 nextDrawable 会抛异常，自取 drawable 的出图线程与节拍对象互斥 | Under g_pq_mu: nextDrawable throws while the layer has the display link object attached, so the present thread that takes its own drawable and the display link object are mutually exclusive
 static int link_on(void) { return g_dm_present_link && g_link != nil; }
-static _Atomic int g_link_hz_dirty;
 extern void nvn_present_hz_refresh(void) __attribute__((weak_import));
 void mtl_mfx_interp_set(int mode) { mfx_set(mode); }
 void mtl_present_hz_refresh(void) {
-    atomic_store_explicit(&g_link_hz_dirty, 1, memory_order_release);
     if (nvn_present_hz_refresh) nvn_present_hz_refresh();
 }
-static int link_target_hz(void) {
+static CAFrameRateRange link_range(int mode) {
+    if (mode == 3) return CAFrameRateRangeMake(30, 30, 30);
+    if (mode == 2) return CAFrameRateRangeMake(60, 120, 120);
     const char *explicit_hz = getenv("DM_PRESENT_HZ"), *rt = getenv("TOTK_REALTIME");
     int hz = explicit_hz ? atoi(explicit_hz) : (rt && !strcmp(rt, "0")) ? 60 : mtl_link_hz();
     /* A display above 120 Hz (a 144 / 160 / 240 Hz monitor) keeps its own rate, up to 240 (hle_nvn.c UNCAPPED_HZ): the
@@ -25662,12 +25665,6 @@ static int link_target_hz(void) {
        18.75 / 25 ms on screen, about 53 FPS) and merge away half of the uncapped game frames. Only an unknown rate
        (below 30) falls back to 60. */
     if (hz < 30) hz = 60; else if (hz > 240) hz = 240;
-    return hz;
-}
-static CAFrameRateRange link_range(int mode) {
-    if (mode == 3) return CAFrameRateRangeMake(30, 30, 30);
-    if (mode == 2) return CAFrameRateRangeMake(60, 120, 120);
-    int hz = link_target_hz();
     return CAFrameRateRangeMake(hz, hz, hz);
 }
 static int g_link_mode = 1;   // 节拍对象当前的模式：1 / 2 同 g_dm_present_link，3 = 省电模式 30 Hz | Current mode of the display link object: 1 / 2 same as g_dm_present_link, 3 = power-saving mode 30 Hz
@@ -25705,9 +25702,7 @@ static void link_sync(void) {   // 游戏出图线程每帧调：把节拍对象
     /* The window's display changed rate (moved from a 60 Hz monitor to a 120 Hz MacBook, or back): the link asks for the
        new one. It kept the rate it was made with, while hle_nvn.c counted refreshes at the new: a 60 fps lock waited for
        two of 60 calls a second and ran at 30 (2026-12-20). */
-    int hz = link_target_hz();
-    int dirty = atomic_exchange_explicit(&g_link_hz_dirty, 0, memory_order_acq_rel);
-    int moved = applied == 1 && want == 1 && g_link && (hz != applied_hz || dirty);
+    int hz = mtl_link_hz(), moved = applied == 1 && want == 1 && g_link && hz != applied_hz;
     if (want == applied && !moved) return;
     g_link_mode = want;
     if (!g_link_started) {
