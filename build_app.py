@@ -3692,7 +3692,7 @@ def main_ns2(args, dump):
     if args.install_mod_romfs and device_app:
         raise BuildError('an iPhone / iPad / Vision Pro build loads no player mod folder, so --install-mod-romfs has nothing to fill: '
                          'build the Mac app (leave out --platform ios) to install a mod\'s RomFS')
-    out = args.out.expanduser().resolve() if args.out else dump.parent / f'{app_name}.app'
+    out = args.out.expanduser().resolve() if args.out else dump.parent / f'{app_name}.{"ipa" if device_app else "app"}'
     work, why = (args.work.expanduser().resolve(), 'given with --work') if args.work else default_work(out, v)
     if out.suffix.lower() not in (('.app', '.ipa') if device_app else ('.app',)):
         raise BuildError('the output must end in .app' + (' or .ipa' if device_app else '') + f': {out}')
@@ -3724,6 +3724,10 @@ def main_ns2(args, dump):
     elif args.native_5k and v != 'bw2':   # Breath of the Wild NS2's heaps are in its code: step_app leaves a mark
         raise BuildError(f'--native-5k is not available for {app_name}')
     heapdef = mod_heapdef(mod, v) if v == 'tk2' else None
+    if device_app:
+        if args.native_5k:
+            raise BuildError('--native-5k is for macOS only')
+        sizes = ()   # iOS never uses macOS 4K/5K heap overlays
     for size in sizes:
         run([py, 'scripts/make_output_res_overlay.py', size, '--version', v,
              *(['--heapdef', str(heapdef)] if heapdef else [])],

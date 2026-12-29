@@ -229,7 +229,7 @@ def main():
     project=project.replace('      - Settings.bundle','      - path: Gen/Settings.bundle',1)
     if ns2:
         project=project.replace('          - game_patches_ns2.c','          - game_patches.c\n          - game_patches_v143.c')
-        if a.version=='tk2':
+        if (rewritten/'nro').is_dir():
             project='\n'.join(line for line in project.splitlines() if not line.lstrip().startswith(('- ro_host.c','- lazy_bind.S')))+'\n'
         define={'dkb':'GAME_DKB','pkp':'GAME_POKOPIA','tk2':'GAME_TOTK2'}[a.version]
         project=project.replace('-I../build\n',f'-I../build -D{define}=1 -DGAME_NS2=1\n')

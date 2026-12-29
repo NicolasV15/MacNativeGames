@@ -460,6 +460,7 @@ class TotkNs2Ios(unittest.TestCase):
         self.assertIn("'tk2':'GAME_TOTK2'", build.replace(' ', ''))
         self.assertIn("'tk2':'totk2'", build.replace(' ', ''))
         self.assertIn("--nro-dir", build)
+        self.assertIn("if (rewritten/'nro').is_dir():", build)
         self.assertEqual(build_ipa.url_scheme('tk2'), 'mng-tk2')
         tk2_patches = (TOOLS.parents[1] / 'runtime/tk2_patches.h').read_text()
         self.assertNotIn('#error "Tears of the Kingdom NS2 has no iOS build', tk2_patches)
