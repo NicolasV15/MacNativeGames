@@ -218,7 +218,12 @@ def main():
     run([host,rewritten,'export-ios'],tree,logs/'export-ios.log',e)
     names=['main',*(f'subsdk{i}' for i in range(10) if (rewritten/f'subsdk{i}.patched.bin').is_file()),'sdk']
     embed_cmd=[sys.executable,ios/'tools/gen_embed.py',rewritten,gen/'embed.S','--text-dir',modules]
-    if (rewritten/'nro').is_dir(): embed_cmd+=['--nro-dir',rewritten/'nro']
+    needs_nro=a.version in ('tk2',)
+    nro_manifest=game_data/'nro.txt'
+    if needs_nro:
+        if not nro_manifest.is_file(): raise RuntimeError(f'missing NRO manifest: {nro_manifest} (make game-data-{a.version})')
+        if not (rewritten/'nro').is_dir(): raise RuntimeError(f'missing rewritten NRO dir for {nro_manifest}: {rewritten/"nro"}')
+        embed_cmd+=['--nro-dir',rewritten/'nro','--nro-manifest',nro_manifest]
     embed_cmd+=names
     flags=subprocess.check_output(embed_cmd,text=True,env=env).strip()
     # The app's sources use version-specific patch and generated runtime tables.
@@ -229,8 +234,9 @@ def main():
     project=project.replace('      - Settings.bundle','      - path: Gen/Settings.bundle',1)
     if ns2:
         project=project.replace('          - game_patches_ns2.c','          - game_patches.c\n          - game_patches_v143.c')
-        if (rewritten/'nro').is_dir():
-            project='\n'.join(line for line in project.splitlines() if not line.lstrip().startswith(('- ro_host.c','- lazy_bind.S')))+'\n'
+        if needs_nro:
+            if (rewritten/'nro').is_dir():
+                project='\n'.join(line for line in project.splitlines() if not line.lstrip().startswith(('- ro_host.c','- lazy_bind.S')))+'\n'
         define={'dkb':'GAME_DKB','pkp':'GAME_POKOPIA','tk2':'GAME_TOTK2'}[a.version]
         project=project.replace('-I../build\n',f'-I../build -D{define}=1 -DGAME_NS2=1\n')
         root=plistlib.loads((settings/'Root.plist').read_bytes())

@@ -115,6 +115,11 @@ NS2_OUTPUT_OVERLAYS = {'dkb': ('2560x1440', '3840x2160'), 'tk2': ('3840x2160',)}
 # Switch 2 games whose build ships RomFS patches (scripts/make_romfs_patches.py --version <v>): quick-menu capture
 # timing on Common.Product.140.Nin_Ounce_NVN2.blarc.zs and DmF_SY_GameOver.bfevfl.zs.
 NS2_ROMFS_PATCHES = ('tk2',)
+
+
+def ios_ns2_output_overlays(sizes):
+    """Filter macOS-only 4K/5K heap overlays on iOS while keeping required smaller tables (DKB 2560x1440)."""
+    return tuple(s for s in sizes if s not in ('3840x2160', '5120x2880'))
 APPS['pkp'] = ('Pokémon Pokopia', 'org.macnativegames.pokopia', 'Pokopia')
 APPS['dkb'] = ('Donkey Kong Bananza', 'org.macnativegames.bananza', 'Bananza')
 APPS['tk2'] = ('Tears of the Kingdom NS2', 'org.macnativegames.totk2', 'TOTK2')   # its own app and data: never the Switch 1 app's
@@ -3727,7 +3732,7 @@ def main_ns2(args, dump):
     if device_app:
         if args.native_5k:
             raise BuildError('--native-5k is for macOS only')
-        sizes = ()   # iOS never uses macOS 4K/5K heap overlays
+        sizes = ios_ns2_output_overlays(sizes)   # iOS skips macOS 4K/5K overlays while keeping DKB 2560x1440
     for size in sizes:
         run([py, 'scripts/make_output_res_overlay.py', size, '--version', v,
              *(['--heapdef', str(heapdef)] if heapdef else [])],
