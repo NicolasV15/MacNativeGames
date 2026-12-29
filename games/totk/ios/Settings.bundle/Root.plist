@@ -178,6 +178,26 @@
 		</dict>
 		<dict>
 			<key>FooterText</key>
+			<string>在支援 HDR 的 OLED 螢幕上啟用 16 位元浮點延伸動態範圍輸出，預設關閉。重新啟動遊戲後生效 · Enables 16-bit floating-point Extended Dynamic Range output on HDR-capable OLED displays; off by default. Takes effect after relaunching the game</string>
+			<key>Title</key>
+			<string>高動態範圍 · HDR / EDR</string>
+			<key>Type</key>
+			<string>PSGroupSpecifier</string>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<false/>
+			<key>Key</key>
+			<string>TOTK_HDR</string>
+			<key>TOTKPhone</key>
+			<true/>
+			<key>Title</key>
+			<string>HDR / EDR 輸出 · HDR / EDR output</string>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+		</dict>
+		<dict>
+			<key>FooterText</key>
 			<string>未連接手柄、或手柄沒有陀螺儀時，用手機的陀螺儀與觸覺馬達；有陀螺儀的手柄接手後：碰螢幕換回手機，操作手柄交還。重新啟動遊戲後生效 · uses the phone's gyro and haptic actuator when no controller is connected, or the controller has no gyro; a controller with motion takes the aiming over until the screen is touched (its sticks or buttons take it back). Takes effect after relaunching the game</string>
 			<key>Title</key>
 			<string>觸控操作 · Touch controls</string>
@@ -203,6 +223,80 @@
 			<string>手機震動 · Phone haptics</string>
 			<key>Type</key>
 			<string>PSToggleSwitchSpecifier</string>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<string>0.32</string>
+			<key>Key</key>
+			<string>TOTK_TOUCH_OPACITY</string>
+			<key>Title</key>
+			<string>按鍵透明度 · Button opacity</string>
+			<key>Titles</key>
+			<array>
+				<string>20%</string>
+				<string>32%</string>
+				<string>50%</string>
+				<string>70%</string>
+				<string>85%</string>
+			</array>
+			<key>Type</key>
+			<string>PSMultiValueSpecifier</string>
+			<key>Values</key>
+			<array>
+				<string>0.20</string>
+				<string>0.32</string>
+				<string>0.50</string>
+				<string>0.70</string>
+				<string>0.85</string>
+			</array>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<string>1.0</string>
+			<key>Key</key>
+			<string>TOTK_TOUCH_SCALE</string>
+			<key>Title</key>
+			<string>按鍵縮放 · Button scale</string>
+			<key>Titles</key>
+			<array>
+				<string>80%</string>
+				<string>90%</string>
+				<string>100%</string>
+				<string>115%</string>
+				<string>130%</string>
+			</array>
+			<key>Type</key>
+			<string>PSMultiValueSpecifier</string>
+			<key>Values</key>
+			<array>
+				<string>0.80</string>
+				<string>0.90</string>
+				<string>1.0</string>
+				<string>1.15</string>
+				<string>1.30</string>
+			</array>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<string>default</string>
+			<key>Key</key>
+			<string>TOTK_TOUCH_LAYOUT</string>
+			<key>Title</key>
+			<string>按鍵版面 · Button layout</string>
+			<key>Titles</key>
+			<array>
+				<string>標準 · Default</string>
+				<string>緊湊 · Compact</string>
+				<string>貼邊 · Edge</string>
+			</array>
+			<key>Type</key>
+			<string>PSMultiValueSpecifier</string>
+			<key>Values</key>
+			<array>
+				<string>default</string>
+				<string>compact</string>
+				<string>edge</string>
+			</array>
 		</dict>
 		<dict>
 			<key>FooterText</key>

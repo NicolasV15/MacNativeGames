@@ -98,5 +98,14 @@
   "FPS and frame debug info": "FPS et infos de débogage des images",
   "Active players": "Joueurs actifs",
   "Count me as an active player": "Me compter comme joueur actif",
-  "Once a day: a random install id of the device (a hash of the vendor id), the game, platform and version, to count daily, weekly and monthly players. No name, account or game file; the site keeps only a salted hash of the id and no IP": "Une fois par jour : un identifiant d'installation aléatoire de l'appareil (un hachage de l'identifiant fournisseur), le jeu, la plateforme et la version, pour compter les joueurs quotidiens, hebdomadaires et mensuels. Aucun nom, compte ni fichier de jeu ; le site ne garde qu'un hachage salé de l'identifiant et aucune adresse IP"
+  "Once a day: a random install id of the device (a hash of the vendor id), the game, platform and version, to count daily, weekly and monthly players. No name, account or game file; the site keeps only a salted hash of the id and no IP": "Une fois par jour : un identifiant d'installation aléatoire de l'appareil (un hachage de l'identifiant fournisseur), le jeu, la plateforme et la version, pour compter les joueurs quotidiens, hebdomadaires et mensuels. Aucun nom, compte ni fichier de jeu ; le site ne garde qu'un hachage salé de l'identifiant et aucune adresse IP",
+  "HDR / EDR": "HDR / EDR",
+  "Enables 16-bit floating-point Extended Dynamic Range output on HDR-capable OLED displays; off by default. Takes effect after relaunching the game": "Active la sortie à plage dynamique étendue 16 bits flottants sur les écrans OLED compatibles HDR ; désactivé par défaut. Prend effet au prochain lancement du jeu",
+  "HDR / EDR output": "Sortie HDR / EDR",
+  "Button opacity": "Opacité des boutons",
+  "Button scale": "Taille des boutons",
+  "Button layout": "Disposition des boutons",
+  "Default": "Standard",
+  "Compact": "Compact",
+  "Edge": "Bord"
 }

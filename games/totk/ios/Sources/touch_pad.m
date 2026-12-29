@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include "runtime.h"
 #include "settings_map.h"
+void runtime_settings_toggle(void);
 #if !SHELL_PORT
 int nvn_fps_lock(void);
 void nvn_fps_lock_set(int fps);
@@ -33,18 +34,84 @@ static int touch_current_fps(void) {
    (user 2026-11-17). Bananza and Pokopia save it in their frame-rate row (TOTK_PHONE_FPS) for the next start. */
 typedef struct { CGPoint at; uint64_t bit; NSString *label; CGFloat size; } TouchButton;
 enum { kButtonCount = 16 };
+enum { kTouchLayoutDefault = 0, kTouchLayoutCompact = 1, kTouchLayoutEdge = 2 };
 static const CGFloat kButtonSize = 46;
 static const NSTimeInterval kHideAfter = 3;   // seconds after the last finger lifts, with a controller connected
 static const CGFloat kFpsButtonSize __unused = 34;   // no frame-rate button in a port (SHELL_PORT)
+static const CGFloat kMenuButtonSize = 34;   // compact quick-settings gear button in the top row
 static const CGFloat kPressedAlpha = .7, kPressedScale = .9;   // a held button: its fill, and its size against the resting one
+static const CGFloat kDefaultOpacity = .32, kMinOpacity = .15, kMaxOpacity = .90;
+static const CGFloat kDefaultScale = 1.0, kMinScale = .75, kMaxScale = 1.35;
+static NSString *const kTouchConfigChangedNotification = @"TOTKTouchPadConfigDidChange";
+
+static CGFloat touch_read_float(const char *envName, NSString *defaultsKey, CGFloat fallback, CGFloat lo, CGFloat hi) {
+    const char *env = getenv(envName);
+    double v = fallback;
+    BOOL valid = NO;
+    if (env && *env) {
+        char *end = NULL;
+        double parsed = strtod(env, &end);
+        if (end && end != env && isfinite(parsed)) { v = parsed; valid = YES; }
+    }
+    if (!valid) {
+        id saved = [NSUserDefaults.standardUserDefaults objectForKey:defaultsKey];
+        if ([saved isKindOfClass:NSNumber.class]) {
+            double parsed = [saved doubleValue];
+            if (isfinite(parsed)) { v = parsed; valid = YES; }
+        } else if ([saved isKindOfClass:NSString.class] && [saved length]) {
+            char *end = NULL;
+            double parsed = strtod([saved UTF8String], &end);
+            if (end && end != [saved UTF8String] && isfinite(parsed)) { v = parsed; valid = YES; }
+        }
+    }
+    if (!valid) return fallback;
+    if (v < lo) v = lo;
+    if (v > hi) v = hi;
+    return (CGFloat)v;
+}
+
+static int touch_read_layout(void) {
+    const char *env = getenv("TOTK_TOUCH_LAYOUT");
+    NSString *s = (env && *env) ? @(env) : [NSUserDefaults.standardUserDefaults stringForKey:@"TOTK_TOUCH_LAYOUT"];
+    if ([s isEqualToString:@"compact"]) return kTouchLayoutCompact;
+    if ([s isEqualToString:@"edge"]) return kTouchLayoutEdge;
+    return kTouchLayoutDefault;
+}
+
+static BOOL touch_read_hidden(void) {
+    const char *env = getenv("TOTK_TOUCH_HIDDEN");
+    if (env && *env) return strcmp(env, "0") != 0;
+    return [NSUserDefaults.standardUserDefaults boolForKey:@"TOTK_TOUCH_HIDDEN"];
+}
 
 @implementation TOTKTouchPad {
     NSMapTable<UITouch *, NSValue *> *points;
     NSMapTable<UITouch *, NSValue *> *leftOrigins;    // where each left-stick touch went down
     NSMapTable<UITouch *, NSValue *> *rightOrigins;   // the same for the camera stick
-    BOOL gamepad, concealed;                          // a controller is connected; the layer is hidden for it
+    BOOL gamepad, concealed, touchHidden;             // a controller is connected; concealed for it; hidden via quick drawer
+    CGFloat touchOpacity, touchScale;                 // customizable TOTK_TOUCH_OPACITY (0.15..0.90) & TOTK_TOUCH_SCALE (0.75..1.35)
+    int touchLayout;                                  // TOTK_TOUCH_LAYOUT: default / compact / edge
     uint64_t held;                                    // the buttons a finger holds now: drawn pressed (user 2026-11-21: "点击 屏幕 按钮 没有 按下效果")
     NSTimer *hideTimer;
+}
+
+- (void)reloadConfig {
+    touchOpacity = touch_read_float("TOTK_TOUCH_OPACITY", @"TOTK_TOUCH_OPACITY", kDefaultOpacity, kMinOpacity, kMaxOpacity);
+    touchScale = touch_read_float("TOTK_TOUCH_SCALE", @"TOTK_TOUCH_SCALE", kDefaultScale, kMinScale, kMaxScale);
+    touchLayout = touch_read_layout();
+    BOOL nowHidden = touch_read_hidden();
+    if (nowHidden && !touchHidden) {
+        [points removeAllObjects]; [leftOrigins removeAllObjects]; [rightOrigins removeAllObjects];
+        [self updateState];
+    }
+    touchHidden = nowHidden;
+    [self setNeedsDisplay];
+}
+
+- (void)configChanged:(NSNotification *)note {
+    (void)note;
+    if (NSThread.isMainThread) [self reloadConfig];
+    else dispatch_async(dispatch_get_main_queue(), ^{ [self reloadConfig]; });
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -53,14 +120,22 @@ static const CGFloat kPressedAlpha = .7, kPressedScale = .9;   // a held button:
         points = [NSMapTable strongToStrongObjectsMapTable];
         leftOrigins = [NSMapTable strongToStrongObjectsMapTable];
         rightOrigins = [NSMapTable strongToStrongObjectsMapTable];
+        [self reloadConfig];
         NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
         [center addObserver:self selector:@selector(controllersChanged:) name:GCControllerDidConnectNotification object:nil];
         [center addObserver:self selector:@selector(controllersChanged:) name:GCControllerDidDisconnectNotification object:nil];
         [center addObserver:self selector:@selector(controllersChanged:) name:GCKeyboardDidConnectNotification object:nil];
         [center addObserver:self selector:@selector(controllersChanged:) name:GCKeyboardDidDisconnectNotification object:nil];
+        [center addObserver:self selector:@selector(configChanged:) name:kTouchConfigChangedNotification object:nil];
+        [center addObserver:self selector:@selector(configChanged:) name:NSUserDefaultsDidChangeNotification object:nil];
         [self controllersChanged:nil];
     }
     return self;
+}
+
+- (void)dealloc {
+    [hideTimer invalidate];
+    [NSNotificationCenter.defaultCenter removeObserver:self];
 }
 
 - (void)controllersChanged:(NSNotification *)note {
@@ -105,73 +180,100 @@ static const CGFloat kPressedAlpha = .7, kPressedScale = .9;   // a held button:
 - (void)concealIfIdle { if (gamepad && !points.count) [self conceal]; }
 
 - (CGRect)area { return UIEdgeInsetsInsetRect(self.bounds, self.safeAreaInsets); }
-- (CGFloat)stickRadius { return MIN(70, self.area.size.height * .16); }
+- (CGFloat)scaledButtonSize { return kButtonSize * touchScale; }
+- (CGFloat)stickRadius {
+    CGFloat base = MIN(70, self.area.size.height * .16) * touchScale;
+    if (touchLayout == kTouchLayoutCompact) base *= .90;
+    return base;
+}
 /* Distance between the centre of a button diamond (A/B/X/Y, the d-pad) and each of its buttons. */
-- (CGFloat)diamond { return MIN(52, self.area.size.height * .14); }
-- (CGFloat)hitRadius { return MIN(36, self.diamond * .68); }
+- (CGFloat)diamond {
+    CGFloat base = MIN(52, self.area.size.height * .14) * touchScale;
+    if (touchLayout == kTouchLayoutCompact) base *= .86;
+    return base;
+}
+- (CGFloat)hitRadius { return MIN(36 * touchScale, self.diamond * .68); }
 /* How far the two columns sit inside the safe area: 14% of its width. On an iPhone they move halfway from there toward
    the screen edge, so the gap between the screen edge and the d-pad or A/B/X/Y is half as wide (the user's choice,
    2026-10-19; about 38 points on an iPhone 14, clear of the notch); the stick rings stay inside the safe area. */
 - (CGFloat)columnInset {
     CGFloat full = self.area.size.width * .14;
+    CGFloat bsz = self.scaledButtonSize;
+    CGFloat inset;
     /* On an iPad both columns, and the sticks with them (restingStick), sit one stick radius further out (the user,
        2026-11-03: "往两边 靠一点 一个半径 距离"; 165 -> 95 points on an 11-inch iPad), keeping the outer button clear
        of the edge on a smaller one. */
     if (self.traitCollection.userInterfaceIdiom != UIUserInterfaceIdiomPhone)
-        return MAX(full - self.stickRadius, self.diamond + kButtonSize / 2 + 12);
-    CGFloat side = MAX(self.safeAreaInsets.left, self.safeAreaInsets.right), edgeGap = side + full - (self.diamond + kButtonSize / 2);
-    return MAX(full - edgeGap / 2, self.stickRadius + 4);
+        inset = MAX(full - self.stickRadius, self.diamond + bsz / 2 + 12);
+    else {
+        CGFloat side = MAX(self.safeAreaInsets.left, self.safeAreaInsets.right), edgeGap = side + full - (self.diamond + bsz / 2);
+        inset = MAX(full - edgeGap / 2, self.stickRadius + 4);
+    }
+    if (touchLayout == kTouchLayoutCompact) inset *= 1.12;
+    else if (touchLayout == kTouchLayoutEdge) inset = MAX(inset * .76, self.diamond + bsz / 2 + 6);
+    return inset;
 }
 /* The shoulder buttons move outward the same way on an iPhone: the gap between the screen edge and ZL / ZR is halved,
    and L / R move with them. */
 - (CGFloat)shoulderShift {
     if (self.traitCollection.userInterfaceIdiom != UIUserInterfaceIdiomPhone) return 0;
     CGFloat side = MAX(self.safeAreaInsets.left, self.safeAreaInsets.right);
-    return (side + self.area.size.width * .05 - kButtonSize / 2) / 2;
+    return (side + self.area.size.width * .05 - self.scaledButtonSize / 2) / 2;
 }
-/* The top row (ZL L − frame-rate + R ZR): on an iPad the buttons' top edge one button (46 points) below the screen's
+/* The top row (ZL L − frame-rate + gear R ZR): on an iPad the buttons' top edge one button (46 points) below the screen's
    top edge (the user, 2026-11-03: "最上面 所有按钮 往上", "46点"; their centre 96 -> 69 points on an 11-inch iPad),
    never above the safe area; on an iPhone 12% down the safe area, as before. */
 - (CGFloat)topRow {
     CGRect a = self.area;
+    CGFloat bsz = self.scaledButtonSize;
     if (self.traitCollection.userInterfaceIdiom == UIUserInterfaceIdiomPhone) return CGRectGetMinY(a) + a.size.height * .12;
-    return MAX(CGRectGetMinY(self.bounds) + kButtonSize * 1.5, CGRectGetMinY(a) + kButtonSize / 2);
+    return MAX(CGRectGetMinY(self.bounds) + bsz * 1.5, CGRectGetMinY(a) + bsz / 2);
 }
 /* L3 / R3 in the bottom corners: on an iPad 46 points lower (the user, 2026-11-03: "l3 r3 往下 46点"), their bottom
    edge one button above the screen's bottom edge as the top row's top edge is below its top (centre 704 -> 751 on an
    11-inch iPad), never below the safe area; on an iPhone 88% down the safe area, as before. */
 - (CGFloat)bottomRow {
     CGRect a = self.area;
+    CGFloat bsz = self.scaledButtonSize;
     if (self.traitCollection.userInterfaceIdiom == UIUserInterfaceIdiomPhone) return CGRectGetMinY(a) + a.size.height * .88;
-    return MIN(CGRectGetMaxY(self.bounds) - kButtonSize * 1.5, CGRectGetMaxY(a) - kButtonSize / 2);
+    return MIN(CGRectGetMaxY(self.bounds) - bsz * 1.5, CGRectGetMaxY(a) - bsz / 2);
 }
 - (CGPoint)restingStick:(BOOL)right {
     CGRect a = self.area; CGFloat inset = self.columnInset + self.stickRadius * 1.9;
     /* On an iPad the sticks rest another 90 points toward the edge (the user, 2026-11-03: "两个虚拟摇杆 靠近边缘 90点";
        centre 228 -> 138 points from the edge on an 11-inch iPad), the ring kept on the screen. */
     if (self.traitCollection.userInterfaceIdiom != UIUserInterfaceIdiomPhone) inset = MAX(inset - 90, self.stickRadius + 12);
+    if (touchLayout == kTouchLayoutCompact) inset = MAX(inset * 1.08, self.stickRadius + 12);
+    else if (touchLayout == kTouchLayoutEdge) inset = MAX(inset * .78, self.stickRadius + 8);
     CGFloat lower = self.traitCollection.userInterfaceIdiom == UIUserInterfaceIdiomPhone ? 0 : 10;   // iPad: 10 points lower (the user, 2026-11-03)
     return CGPointMake(right ? CGRectGetMaxX(a) - inset : CGRectGetMinX(a) + inset, CGRectGetMinY(a) + a.size.height * .80 + lower);
 }
 
 - (void)buttons:(TouchButton *)b {
     CGRect a = self.area; CGFloat x = CGRectGetMinX(a), y = CGRectGetMinY(a), w = a.size.width, h = a.size.height, d = self.diamond;
-    CGFloat top = self.topRow, bottom = self.bottomRow;
+    CGFloat top = self.topRow, bottom = self.bottomRow, bsz = self.scaledButtonSize;
     CGFloat inset = self.columnInset, shift = self.shoulderShift;
     /* On an iPad the d-pad and A/B/X/Y sit 150 points lower (the user, 2026-11-03: "左边方向键、右边 ABXY ... 往下移 150 点";
        centre 336 -> 486 on an 11-inch iPad, the lowest button's edge still above the stick ring). */
     CGFloat mid = y + h * .42 + (self.traitCollection.userInterfaceIdiom == UIUserInterfaceIdiomPhone ? 0 : 150);
     CGPoint face = CGPointMake(x + w - inset, mid), pad = CGPointMake(x + inset, mid);
     TouchButton all[kButtonCount] = {
-        {{face.x + d, face.y}, 1, @"A", kButtonSize}, {{face.x, face.y + d}, 2, @"B", kButtonSize}, {{face.x, face.y - d}, 4, @"X", kButtonSize}, {{face.x - d, face.y}, 8, @"Y", kButtonSize},
-        {{x + w * .05 - shift, top}, 256, @"ZL", kButtonSize}, {{x + w * .16 - shift, top}, 64, @"L", kButtonSize}, {{x + w * .84 + shift, top}, 128, @"R", kButtonSize}, {{x + w * .95 + shift, top}, 512, @"ZR", kButtonSize},
-        {{x + w * .40, top}, 2048, @"−", kButtonSize}, {{x + w * .60, top}, 1024, @"+", kButtonSize},
-        {{pad.x - d, pad.y}, 4096, @"◀", kButtonSize}, {{pad.x, pad.y - d}, 8192, @"▲", kButtonSize}, {{pad.x + d, pad.y}, 16384, @"▶", kButtonSize}, {{pad.x, pad.y + d}, 32768, @"▼", kButtonSize},
-        {{x + w * .05 - shift, bottom}, 16, @"L3", kButtonSize}, {{x + w * .95 + shift, bottom}, 32, @"R3", kButtonSize}};
+        {{face.x + d, face.y}, 1, @"A", bsz}, {{face.x, face.y + d}, 2, @"B", bsz}, {{face.x, face.y - d}, 4, @"X", bsz}, {{face.x - d, face.y}, 8, @"Y", bsz},
+        {{x + w * .05 - shift, top}, 256, @"ZL", bsz}, {{x + w * .16 - shift, top}, 64, @"L", bsz}, {{x + w * .84 + shift, top}, 128, @"R", bsz}, {{x + w * .95 + shift, top}, 512, @"ZR", bsz},
+        {{x + w * .40, top}, 2048, @"−", bsz}, {{x + w * .60, top}, 1024, @"+", bsz},
+        {{pad.x - d, pad.y}, 4096, @"◀", bsz}, {{pad.x, pad.y - d}, 8192, @"▲", bsz}, {{pad.x + d, pad.y}, 16384, @"▶", bsz}, {{pad.x, pad.y + d}, 32768, @"▼", bsz},
+        {{x + w * .05 - shift, bottom}, 16, @"L3", bsz}, {{x + w * .95 + shift, bottom}, 32, @"R3", bsz}};
     for (int i = 0; i < kButtonCount; i++) b[i] = all[i];
 }
 
 - (CGPoint)fpsButton { return CGPointMake(CGRectGetMidX(self.area), self.topRow); }   // in the top row
+- (CGPoint)menuButton {
+    CGRect a = self.area;
+    return CGPointMake(CGRectGetMinX(a) + a.size.width * .72, self.topRow);   // clear of + (.60) and R (.84)
+}
+- (BOOL)menuButtonAt:(CGPoint)p {
+    CGPoint m = self.menuButton; return hypot(p.x - m.x, p.y - m.y) < kMenuButtonSize * .75;
+}
 - (BOOL)fpsButtonAt:(CGPoint)p {
 #if SHELL_PORT   // a port's frame rate is chosen before it starts (Animal Crossing) or is the game's own (Super Mario Odyssey); Animal Crossing's frame rate is chosen before it starts (its 60 FPS text is mapped then; loader.c): no button
     (void)p; return NO;
@@ -232,8 +334,11 @@ static void stick_axes(CGPoint from, CGPoint to, CGFloat radius, int32_t *x, int
     (void)event; concealed = NO; [hideTimer invalidate]; hideTimer = nil;
     totk_device_motion_note_touch();   // a finger on the screen takes the aiming from a controller's gyro (phone_motion.m)
     for (UITouch *t in touches) {
-        CGPoint p = [t locationInView:self]; NSValue *v = [NSValue valueWithCGPoint:p]; [points setObject:v forKey:t];
+        CGPoint p = [t locationInView:self];
+        if ([self menuButtonAt:p]) { runtime_settings_toggle(); continue; }   // opens quick settings drawer; disturbs no Npad hitbox
+        if (touchHidden) continue;
         if ([self fpsButtonAt:p]) { [self switchFrameRate]; continue; }   // pressed no Npad button and moves no stick
+        NSValue *v = [NSValue valueWithCGPoint:p]; [points setObject:v forKey:t];
         if ([self buttonAt:p]) continue;
         [(p.x < CGRectGetMidX(self.bounds) ? leftOrigins : rightOrigins) setObject:v forKey:t];
     }
@@ -241,7 +346,10 @@ static void stick_axes(CGPoint from, CGPoint to, CGFloat radius, int32_t *x, int
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
-    for (UITouch *t in touches) [points setObject:[NSValue valueWithCGPoint:[t locationInView:self]] forKey:t];
+    for (UITouch *t in touches) {
+        if (![points objectForKey:t]) continue;
+        [points setObject:[NSValue valueWithCGPoint:[t locationInView:self]] forKey:t];
+    }
     [self updateState];
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
@@ -252,29 +360,54 @@ static void stick_axes(CGPoint from, CGPoint to, CGFloat radius, int32_t *x, int
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { [self touchesEnded:touches withEvent:event]; }
 - (void)safeAreaInsetsDidChange { [super safeAreaInsetsDidChange]; [self setNeedsDisplay]; }
 
-static void draw_stick(CGContextRef c, CGPoint o, CGPoint p, CGFloat r) {
+static void draw_stick(CGContextRef c, CGPoint o, CGPoint p, CGFloat r, CGFloat knobSize) {
     int32_t x, y; stick_axes(o, p, r, &x, &y); CGContextStrokeEllipseInRect(c, CGRectMake(o.x - r, o.y - r, 2 * r, 2 * r));
     CGPoint k = CGPointMake(o.x + x / 32767.0 * r, o.y - y / 32767.0 * r);
-    CGRect knob = CGRectMake(k.x - kButtonSize / 2, k.y - kButtonSize / 2, kButtonSize, kButtonSize);
+    CGRect knob = CGRectMake(k.x - knobSize / 2, k.y - knobSize / 2, knobSize, knobSize);
     CGContextFillEllipseInRect(c, knob); CGContextStrokeEllipseInRect(c, knob);
 }
 
+- (void)drawMenuButton:(CGContextRef)c ink:(UIColor *)ink fill:(CGColorRef)fill {
+    CGPoint m = self.menuButton;
+    CGRect box = CGRectMake(m.x - kMenuButtonSize / 2, m.y - kMenuButtonSize / 2, kMenuButtonSize, kMenuButtonSize);
+    UIBezierPath *key = [UIBezierPath bezierPathWithRoundedRect:box cornerRadius:8];
+    CGContextSetStrokeColorWithColor(c, ink.CGColor);
+    CGContextSetFillColorWithColor(c, fill);
+    [key fill]; [key stroke];
+    UIImage *gear = [UIImage systemImageNamed:@"gearshape.fill"];
+    if (gear) {
+        UIImage *tinted = [gear imageWithTintColor:ink renderingMode:UIImageRenderingModeAlwaysOriginal];
+        [tinted drawInRect:CGRectInset(box, 8, 8)];
+    } else {
+        NSDictionary *small = @{NSFontAttributeName: [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold], NSForegroundColorAttributeName: ink};
+        CGSize z = [@"⚙" sizeWithAttributes:small];
+        [@"⚙" drawAtPoint:CGPointMake(m.x - z.width / 2, m.y - z.height / 2) withAttributes:small];
+    }
+}
+
 - (void)drawRect:(CGRect)rect {
+    (void)rect;
     if (concealed) return;
-    (void)rect; CGContextRef c = UIGraphicsGetCurrentContext(); UIColor *ink = [UIColor colorWithWhite:1 alpha:.32];
+    CGContextRef c = UIGraphicsGetCurrentContext();
+    UIColor *ink = [UIColor colorWithWhite:1 alpha:touchOpacity];
     // One fill for every button and knob, set before each fill: drawing a label leaves the context's fill colour at the
     // label's, which once made every button after A (the first drawn) brighter than A and the stick knobs.
     CGColorRef fill = ink.CGColor; CGContextSetStrokeColorWithColor(c, ink.CGColor); CGContextSetFillColorWithColor(c, fill); CGContextSetLineWidth(c, 2);
-    CGFloat r = self.stickRadius;
+    if (touchHidden) {
+        UIColor *subtle = [UIColor colorWithWhite:1 alpha:MIN(touchOpacity, .28)];
+        [self drawMenuButton:c ink:subtle fill:subtle.CGColor];
+        return;
+    }
+    CGFloat r = self.stickRadius, knobSize = self.scaledButtonSize;
     // Each stick is drawn where its finger went down, or at its resting place while idle.
-    if (!leftOrigins.count) { CGPoint rest = [self restingStick:NO]; draw_stick(c, rest, rest, r); }
-    if (!rightOrigins.count) { CGPoint rest = [self restingStick:YES]; draw_stick(c, rest, rest, r); }
-    for (UITouch *t in leftOrigins.keyEnumerator) draw_stick(c, [leftOrigins objectForKey:t].CGPointValue, [points objectForKey:t].CGPointValue, r);
-    for (UITouch *t in rightOrigins.keyEnumerator) draw_stick(c, [rightOrigins objectForKey:t].CGPointValue, [points objectForKey:t].CGPointValue, r);
-    NSDictionary *attrs = @{NSFontAttributeName: [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold], NSForegroundColorAttributeName: ink};
+    if (!leftOrigins.count) { CGPoint rest = [self restingStick:NO]; draw_stick(c, rest, rest, r, knobSize); }
+    if (!rightOrigins.count) { CGPoint rest = [self restingStick:YES]; draw_stick(c, rest, rest, r, knobSize); }
+    for (UITouch *t in leftOrigins.keyEnumerator) draw_stick(c, [leftOrigins objectForKey:t].CGPointValue, [points objectForKey:t].CGPointValue, r, knobSize);
+    for (UITouch *t in rightOrigins.keyEnumerator) draw_stick(c, [rightOrigins objectForKey:t].CGPointValue, [points objectForKey:t].CGPointValue, r, knobSize);
+    NSDictionary *attrs = @{NSFontAttributeName: [UIFont systemFontOfSize:MAX(11, 15 * touchScale) weight:UIFontWeightSemibold], NSForegroundColorAttributeName: ink};
     TouchButton b[kButtonCount]; [self buttons:b];
     // A held button is drawn pressed: lit (a brighter fill, its label dark on it) and a little smaller, as if pushed in.
-    UIColor *lit = [UIColor colorWithWhite:1 alpha:kPressedAlpha];
+    UIColor *lit = [UIColor colorWithWhite:1 alpha:MIN(.95, MAX(kPressedAlpha, touchOpacity + .25))];
     NSDictionary *litAttrs = @{NSFontAttributeName: attrs[NSFontAttributeName], NSForegroundColorAttributeName: [UIColor colorWithWhite:0 alpha:.75]};
     for (int i = 0; i < kButtonCount; i++) {
         BOOL down = (held & b[i].bit) != 0;
@@ -297,5 +430,6 @@ static void draw_stick(CGContextRef c, CGPoint o, CGPoint p, CGFloat r) {
     NSDictionary *small = @{NSFontAttributeName: [UIFont monospacedDigitSystemFontOfSize:(curFps >= 100 ? 11 : 13) weight:UIFontWeightSemibold], NSForegroundColorAttributeName: ink};
     CGSize z = [rate sizeWithAttributes:small]; [rate drawAtPoint:CGPointMake(f.x - z.width / 2, f.y - z.height / 2) withAttributes:small];
 #endif
+    [self drawMenuButton:c ink:ink fill:fill];
 }
 @end

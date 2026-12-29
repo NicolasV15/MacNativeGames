@@ -3,11 +3,21 @@
    runtime_ios_attach_layer, and calls the loader's main on a game thread. No guest frame is synthesized. */
 #import <UIKit/UIKit.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CATransaction.h>
 #import <Metal/Metal.h>
+#include <math.h>
 #include <stdatomic.h>
 #include "runtime.h"
 #include "totk_ui_lang.h"
 static CAMetalLayer *metalLayer;
+static __weak UIView *hostView;
+#if !TARGET_OS_VISION
+static _Atomic float hdrHeadroom = 1.0f;
+static _Atomic int hdrEnabled;
+static CGColorSpaceRef hdrSDRColorSpace;
+static int hdrSDRRemembered;
+static NSTimer *hdrTimer;
+#endif
 static UIView *bootOverlay;
 static UILabel *bootStage,*bootDetail;
 static UIProgressView *bootProgress;
@@ -32,8 +42,66 @@ void runtime_ios_device_uuid(uint8_t out[16]) {
 void hle_bind_system_event(void *,int);
 void hle_signal_system_event(void *);
 void *front_metal_layer(void){return (__bridge void *)metalLayer;}
-/* This frontend presents an SDR BGRA8 surface (HDR is available only on the Mac): its white headroom is one. */
-float front_hdr_headroom(void){return 1.0f;}
+#if !TARGET_OS_VISION
+static UIScreen *ios_screen_for(UIView *host) {
+ UIView *v = host ?: hostView;
+ if (v.window.screen) return v.window.screen;
+ if (v.window.windowScene.screen) return v.window.windowScene.screen;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+ return UIScreen.mainScreen;
+#pragma clang diagnostic pop
+}
+static int ios_hdr_opt_in(void) {
+ const char *e = getenv("TOTK_HDR");
+ return e && !strcmp(e, "1");
+}
+/* Opt-in iOS OLED HDR/EDR (TOTK_HDR=1): matches macOS frontend.m's FP16 extended linear sRGB surface contract
+   when the active screen supports EDR (potentialEDRHeadroom > 1.0), and stays BGRA8 SDR otherwise. */
+static void ios_hdr_update(UIView *host) {
+ if (!metalLayer) return;
+ if (!hdrSDRRemembered) {
+  hdrSDRColorSpace = metalLayer.colorspace;
+  if (hdrSDRColorSpace) CFRetain(hdrSDRColorSpace);
+  hdrSDRRemembered = 1;
+ }
+ int optIn = ios_hdr_opt_in();
+ UIScreen *scr = ios_screen_for(host);
+ double potential = scr ? scr.potentialEDRHeadroom : 1.0;
+ double current = scr ? scr.currentEDRHeadroom : 1.0;
+ BOOL supported = isfinite(potential) && potential > 1.0;
+ BOOL on = optIn && supported;
+ atomic_store_explicit(&hdrEnabled, on ? 1 : 0, memory_order_relaxed);
+ float headroom = 1.0f;
+ if (on && isfinite(current) && current > 1.0) headroom = (float)current;
+ float prev = atomic_exchange_explicit(&hdrHeadroom, headroom, memory_order_relaxed);
+ MTLPixelFormat wantFormat = on ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
+ if (metalLayer.pixelFormat != wantFormat || metalLayer.wantsExtendedDynamicRangeContent != on) {
+  CGColorSpaceRef cs = on ? CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB) : NULL;
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  metalLayer.pixelFormat = wantFormat;
+  metalLayer.wantsExtendedDynamicRangeContent = on;
+  metalLayer.colorspace = on ? cs : hdrSDRColorSpace;
+  [CATransaction commit];
+  if (cs) CGColorSpaceRelease(cs);
+  fprintf(stderr, "[hdr] iOS surface %s: format %lu, EDR %d, headroom %.3f (potential %.3f), color space %s\n",
+          on ? "on" : "off", (unsigned long)wantFormat, (int)on, (double)headroom, potential,
+          on ? "extendedLinearSRGB" : "default");
+ } else if (fabsf(prev - headroom) > 0.05f) {
+  fprintf(stderr, "[hdr] iOS headroom %.3f (potential %.3f)\n", (double)headroom, potential);
+ }
+}
+#endif
+/* Real EDR headroom on iOS: 1.0f when HDR is disabled or unsupported; the active screen's currentEDRHeadroom
+   when opt-in TOTK_HDR=1 and potentialEDRHeadroom > 1.0. */
+float front_hdr_headroom(void){
+#if TARGET_OS_VISION
+ return 1.0f;
+#else
+ return atomic_load_explicit(&hdrHeadroom, memory_order_relaxed);
+#endif
+}
 void front_frame_presented(void){
  if(atomic_fetch_add_explicit(&presentedFrames,1,memory_order_relaxed)==0){
   fprintf(stderr,"[totk-boot] %.3f first presented frame\n",(runtime_now_ns()-bootStartNS)/1e9);
@@ -110,7 +178,8 @@ static int ios_screen_max_hz(void) {
 #if TARGET_OS_VISION
     return TOTK_IOS_LINK_HZ;
 #else
-    int s = (int)UIScreen.mainScreen.maximumFramesPerSecond;
+    UIScreen *scr = ios_screen_for(hostView);
+    int s = (int)scr.maximumFramesPerSecond;
     return s > 0 ? s : TOTK_IOS_LINK_HZ;
 #endif
 }
@@ -133,14 +202,17 @@ static int ios_wanted_link_hz(void) {
 }
 int front_display_link_hz(void) { return atomic_load(&g_ios_link_hz); }
 void runtime_ios_sync_link_hz(void) {
-    int hz = ios_wanted_link_hz();
-    atomic_store(&g_ios_link_hz, hz);
+    __block int hz = TOTK_IOS_LINK_HZ;
+    __block int scrMax = TOTK_IOS_LINK_HZ;
     void (^apply)(void) = ^{
+        hz = ios_wanted_link_hz();
+        scrMax = ios_screen_max_hz();
+        atomic_store(&g_ios_link_hz, hz);
         if (displayLink) displayLink.preferredFrameRateRange = CAFrameRateRangeMake(hz, hz, hz);
     };
     if (NSThread.isMainThread) apply();
     else dispatch_sync(dispatch_get_main_queue(), apply);
-    fprintf(stderr, "[totk] display link %d Hz (screen max %d Hz)\n", hz, ios_screen_max_hz());
+    fprintf(stderr, "[totk] display link %d Hz (screen max %d Hz)\n", hz, scrMax);
 }
 
 @interface TOTKVsync:NSObject
@@ -150,13 +222,17 @@ void runtime_ios_sync_link_hz(void) {
 @end
 static TOTKVsync *vsyncTarget;
 
-/* visionOS windows resize after launch; keep the drawable and camera aspect in step with the view. */
+/* visionOS windows, iPad Stage Manager, and external displays resize or move across screens: keep the drawable,
+   safe area insets, EDR headroom, and display link rate in step with host.window.screen. */
 void runtime_ios_sync_drawable(UIView *host){
- if(!metalLayer||host.bounds.size.width<1||host.bounds.size.height<1)return;
+ if(host)hostView=host;
+ if(!metalLayer||!host||host.bounds.size.width<1||host.bounds.size.height<1)return;
 #if TARGET_OS_VISION
  CGFloat s=host.traitCollection.displayScale>0?host.traitCollection.displayScale:2;
 #else
- CGFloat s=host.window.screen.nativeScale>0?host.window.screen.nativeScale:UIScreen.mainScreen.nativeScale;
+ UIScreen *scr=ios_screen_for(host);
+ CGFloat s=scr.nativeScale>0?scr.nativeScale:1;
+ ios_hdr_update(host);
 #endif
  metalLayer.contentsScale=s;
  /* TOTK_IOS_DRAWABLE_H (default 720; 0 = native pixels): build the drawable this many pixels tall at the view's aspect, so the
@@ -166,10 +242,19 @@ void runtime_ios_sync_drawable(UIView *host){
  /* the 16:9 picture should get about want rows: a screen narrower than 16:9 (an iPad, about 4:3; 2026-10-17) holds it by
     width, so there the drawable is want*16/9 columns wide (1281x890 on a 2360x1640 iPad); an iPhone keeps want rows */
  if(want>0){double h=vw/vh<16.0/9.0?round(want*16.0/9.0*vh/vw):(double)want;if(h<vh){vw=round(vw*h/vh);vh=h;}}
- if(CGSizeEqualToSize(metalLayer.drawableSize,CGSizeMake(vw,vh)))return;
- metalLayer.drawableSize=CGSizeMake(vw,vh);
- fprintf(stderr,"[totk] view drawable %.0fx%.0f (screen scale %.1f, TOTK_IOS_DRAWABLE_H=%ld)\n",vw,vh,s,want);runtime_aspect_view(vw,vh);   /* full screen: the camera takes the drawable's shape (aspect_patch.h) */
+ if(!CGSizeEqualToSize(metalLayer.drawableSize,CGSizeMake(vw,vh))){
+  metalLayer.drawableSize=CGSizeMake(vw,vh);
+  fprintf(stderr,"[totk] view drawable %.0fx%.0f (screen scale %.1f, TOTK_IOS_DRAWABLE_H=%ld)\n",vw,vh,s,want);runtime_aspect_view(vw,vh);   /* full screen: the camera takes the drawable's shape (aspect_patch.h) */
+ }
  runtime_ios_sync_safe_area(host);
+ if(displayLink){
+  int hz=ios_wanted_link_hz();
+  if(hz!=atomic_load(&g_ios_link_hz)){
+   atomic_store(&g_ios_link_hz,hz);
+   displayLink.preferredFrameRateRange=CAFrameRateRangeMake(hz,hz,hz);
+   fprintf(stderr,"[totk] display link %d Hz (screen max %d Hz)\n",hz,ios_screen_max_hz());
+  }
+ }
 }
 /* The safe area (notch, rounded corners, home indicator) in drawable pixels: the HUD's corner boxes keep out of it
    (nvn_mtl.m). The view's safeAreaInsetsDidChange calls it too: at the first drawable the view is in no window yet and
@@ -184,6 +269,7 @@ void runtime_ios_sync_safe_area(UIView *host){
 /* Called on the main thread by the app before the game thread starts. */
 void runtime_ios_attach_layer(CAMetalLayer *layer,UIView *host){
  bootStartNS=runtime_now_ns();
+ hostView=host;
  metalLayer=layer;metalLayer.device=MTLCreateSystemDefaultDevice();metalLayer.pixelFormat=MTLPixelFormatBGRA8Unorm;metalLayer.framebufferOnly=NO;
  runtime_ios_sync_drawable(host);
  bootOverlay=[[UIView alloc] initWithFrame:host.bounds];bootOverlay.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;
@@ -202,7 +288,21 @@ void runtime_ios_attach_layer(CAMetalLayer *layer,UIView *host){
  [bootOverlay addSubview:bootStage];[bootOverlay addSubview:bootDetail];[bootOverlay addSubview:bootProgress];[host addSubview:bootOverlay];
  NSNotificationCenter *nc=NSNotificationCenter.defaultCenter;
  [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n){(void)n;app_active_changed(0);}];
- [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n){(void)n;app_active_changed(1);}];
+ [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n){
+  (void)n;app_active_changed(1);
+#if !TARGET_OS_VISION
+  ios_hdr_update(hostView);
+#endif
+ }];
+#if !TARGET_OS_VISION
+ [nc addObserverForName:UIScreenBrightnessDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){
+  (void)n;ios_hdr_update(hostView);
+ }];
+ if(ios_hdr_opt_in()){
+  [hdrTimer invalidate];
+  hdrTimer=[NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t){(void)t;ios_hdr_update(hostView);}];
+ }
+#endif
  vsyncTarget=[TOTKVsync new];displayLink=[CADisplayLink displayLinkWithTarget:vsyncTarget selector:@selector(tick:)];
  int linkHz=ios_wanted_link_hz();atomic_store(&g_ios_link_hz,linkHz);
  displayLink.preferredFrameRateRange=CAFrameRateRangeMake(linkHz,linkHz,linkHz);[displayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];

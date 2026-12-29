@@ -5,6 +5,7 @@
 #import <GameController/GameController.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <TargetConditionals.h>
+#include <mach/mach.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -12,6 +13,8 @@
 #include <unistd.h>
 #include <math.h>
 #include "runtime.h"
+#include "fps_overlay.h"
+#include "totk_ui_lang.h"
 #include "game_version.h"   // GAME_FOLDER and TOTK_GAME_VERSION of this build (build_ipa.py's -D flags)
 #include "dmsh_chain.h"
 #include "settings_map.h"
@@ -287,8 +290,414 @@ static void cloud_folder_apply(void) {
     if (stale) { NSData *fresh = [url bookmarkDataWithOptions:0 includingResourceValuesForKeys:nil relativeToURL:nil error:nil]; if (fresh) [d setObject:fresh forKey:CloudBookmark]; }
     setenv("TOTK_CLOUD_SAVE_FOLDER", url.path.fileSystemRepresentation, 1);
 }
-/* Key 1's settings panel is Mac only (runtime/frontend.m). */
-void runtime_settings_toggle(void) {}
+int dm_thermal_now(void);
+#if !SHELL_PORT
+int nvn_fps_lock(void);
+int front_display_link_hz(void);
+float front_hdr_headroom(void);
+#endif
+
+static NSString *const kQuickTouchChangedNotification = @"TOTKTouchPadConfigDidChange";
+
+static NSString *qtext(NSString *zh, NSString *en) { return totk_ui_zh() ? zh : en; }
+
+static double quick_phys_footprint_mb(void) {
+    task_vm_info_data_t vi;
+    mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &cnt) != KERN_SUCCESS) return -1.0;
+    return (double)vi.phys_footprint / (1024.0 * 1024.0);
+}
+
+static NSString *quick_thermal_label(int state) {
+    switch (state) {
+    case 0: return qtext(@"正常", @"Nominal");
+    case 1: return qtext(@"温热", @"Fair");
+    case 2: return qtext(@"严重", @"Serious");
+    case 3: return qtext(@"过热", @"Critical");
+    default: return qtext(@"未知", @"Unknown");
+    }
+}
+
+static double quick_read_touch_float(const char *envName, NSString *key, double fallback, double lo, double hi) {
+    const char *env = getenv(envName);
+    double v = fallback;
+    BOOL ok = NO;
+    if (env && *env) {
+        char *end = NULL;
+        double p = strtod(env, &end);
+        if (end && end != env && isfinite(p)) { v = p; ok = YES; }
+    }
+    if (!ok) {
+        id saved = [NSUserDefaults.standardUserDefaults objectForKey:key];
+        if ([saved isKindOfClass:NSNumber.class]) {
+            double p = [saved doubleValue];
+            if (isfinite(p)) { v = p; ok = YES; }
+        } else if ([saved isKindOfClass:NSString.class] && [saved length]) {
+            char *end = NULL;
+            double p = strtod([saved UTF8String], &end);
+            if (end && end != [saved UTF8String] && isfinite(p)) { v = p; ok = YES; }
+        }
+    }
+    if (!ok) return fallback;
+    return fmin(hi, fmax(lo, v));
+}
+
+#if !SHELL_PORT
+static int quick_screen_max_hz(UIView *view) {
+#if TARGET_OS_VISION
+    (void)view;
+    return 60;
+#else
+    UIScreen *scr = view.window.screen ?: view.window.windowScene.screen;
+    if (!scr) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        scr = UIScreen.mainScreen;
+#pragma clang diagnostic pop
+    }
+    int hz = (int)scr.maximumFramesPerSecond;
+    return hz > 0 ? hz : 60;
+#endif
+}
+
+static int quick_current_fps(void) {
+    if (runtime_phone_fps() == 30) return 30;
+    int lock = nvn_fps_lock();
+    if (lock > 0) return lock;
+    int link = front_display_link_hz();
+    return link > 60 ? link : 60;
+}
+
+static void quick_apply_fps(int fps) {
+    if (fps == 30) {
+        unsetenv("TOTK_FPS_LOCK");
+        setenv("TOTK_IOS_MAX_HZ", "60", 1);
+        nvn_fps_lock_set(0);
+        runtime_phone_fps_set(30);
+    } else if (fps == 40) {
+        setenv("TOTK_FPS_LOCK", "40", 1);
+        setenv("TOTK_IOS_MAX_HZ", "120", 1);
+        runtime_phone_fps_set(60);
+        nvn_fps_lock_set(40);
+    } else if (fps == 120) {
+        setenv("TOTK_FPS_LOCK", "120", 1);
+        setenv("TOTK_IOS_MAX_HZ", "120", 1);
+        runtime_phone_fps_set(60);
+        nvn_fps_lock_set(0);
+    } else {
+        unsetenv("TOTK_FPS_LOCK");
+        setenv("TOTK_IOS_MAX_HZ", "60", 1);
+        nvn_fps_lock_set(0);
+        runtime_phone_fps_set(60);
+    }
+    runtime_ios_sync_link_hz();
+#if defined(GAME_NS2) && !defined(GAME_TOTK2) && !defined(GAME_BOTW2)
+    [NSUserDefaults.standardUserDefaults setObject:(fps == 30 ? @"30" : @"60") forKey:@"TOTK_PHONE_FPS"];
+#endif
+    [NSNotificationCenter.defaultCenter postNotificationName:kQuickTouchChangedNotification object:nil];
+}
+#endif
+
+static const int kQuickHudModes[] = {HUD_MODE_OFF, HUD_MODE_BARE, HUD_MODE_MINIMAL, HUD_MODE_ALL, HUD_MODE_FULL};
+
+@interface TOTKQuickDrawerView : UIView
+@property(nonatomic,copy) void (^onDismiss)(void);
+- (void)refreshTelemetry;
+- (void)stopTimer;
+@end
+
+@implementation TOTKQuickDrawerView {
+    UILabel *_telemetryLabel;
+    UILabel *_opacityValueLabel;
+    UILabel *_scaleValueLabel;
+#if !SHELL_PORT
+    UISegmentedControl *_fpsSeg;
+#endif
+    UISegmentedControl *_hudSeg;
+    UISwitch *_touchVisSwitch;
+    UISlider *_opacitySlider;
+    UISlider *_scaleSlider;
+    UISegmentedControl *_layoutSeg;
+    NSTimer *_timer;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.35];
+
+    UIControl *backdrop = [[UIControl alloc] initWithFrame:self.bounds];
+    backdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [backdrop addTarget:self action:@selector(dismissTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self addSubview:backdrop];
+
+    UIVisualEffectView *panel = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark]];
+    panel.translatesAutoresizingMaskIntoConstraints = NO;
+    panel.layer.cornerRadius = 18;
+    panel.layer.masksToBounds = YES;
+    panel.layer.borderWidth = 1;
+    panel.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor;
+    [self addSubview:panel];
+
+    UILayoutGuide *safe = self.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [panel.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
+        [panel.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
+        [panel.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
+        [panel.widthAnchor constraintEqualToConstant:MIN(340, MAX(280, frame.size.width * 0.44))]
+    ]];
+
+    UIScrollView *scroll = [UIScrollView new];
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    scroll.alwaysBounceVertical = YES;
+    [panel.contentView addSubview:scroll];
+
+    UIStackView *stack = [UIStackView new];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.alignment = UIStackViewAlignmentFill;
+    stack.spacing = 12;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [scroll addSubview:stack];
+
+    UILayoutGuide *content = scroll.contentLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [scroll.topAnchor constraintEqualToAnchor:panel.contentView.topAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:panel.contentView.bottomAnchor],
+        [scroll.leadingAnchor constraintEqualToAnchor:panel.contentView.leadingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:panel.contentView.trailingAnchor],
+        [stack.topAnchor constraintEqualToAnchor:content.topAnchor constant:14],
+        [stack.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-14],
+        [stack.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:14],
+        [stack.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-14],
+        [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-28]
+    ]];
+
+    UILabel *title = [UILabel new];
+    title.text = qtext(@"快捷设置", @"Quick Settings");
+    title.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold];
+    title.textColor = UIColor.whiteColor;
+    UIButtonConfiguration *closeCfg = [UIButtonConfiguration plainButtonConfiguration];
+    closeCfg.image = [UIImage systemImageNamed:@"xmark.circle.fill"];
+    closeCfg.baseForegroundColor = [UIColor colorWithWhite:0.8 alpha:1];
+    __weak TOTKQuickDrawerView *weakSelf = self;
+    UIButton *closeBtn = [UIButton buttonWithConfiguration:closeCfg primaryAction:[UIAction actionWithHandler:^(UIAction *a) {
+        (void)a; [weakSelf dismissTapped];
+    }]];
+    UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:@[title, closeBtn]];
+    header.alignment = UIStackViewAlignmentCenter;
+    header.distribution = UIStackViewDistributionEqualSpacing;
+    [stack addArrangedSubview:header];
+
+    _telemetryLabel = [UILabel new];
+    _telemetryLabel.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];
+    _telemetryLabel.textColor = [UIColor colorWithRed:0.65 green:0.90 blue:1.0 alpha:1];
+    _telemetryLabel.numberOfLines = 2;
+    [stack addArrangedSubview:_telemetryLabel];
+
+#if !SHELL_PORT
+    [stack addArrangedSubview:[self sectionLabel:qtext(@"实时帧率", @"Live FPS")]];
+    _fpsSeg = [[UISegmentedControl alloc] initWithItems:@[@"30", @"40", @"60", @"120"]];
+    _fpsSeg.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    [_fpsSeg addTarget:self action:@selector(fpsChanged) forControlEvents:UIControlEventValueChanged];
+    [stack addArrangedSubview:_fpsSeg];
+#endif
+
+    [stack addArrangedSubview:[self sectionLabel:qtext(@"性能信息", @"HUD Overlay")]];
+    _hudSeg = [[UISegmentedControl alloc] initWithItems:@[
+        qtext(@"关", @"Off"), qtext(@"极简", @"Bare"), qtext(@"精简", @"Min"), qtext(@"全部", @"All"), qtext(@"调试", @"Full")
+    ]];
+    _hudSeg.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    [_hudSeg addTarget:self action:@selector(hudChanged) forControlEvents:UIControlEventValueChanged];
+    [stack addArrangedSubview:_hudSeg];
+
+    [stack addArrangedSubview:[self sectionLabel:qtext(@"触控设置", @"Touch Controls")]];
+    _touchVisSwitch = [UISwitch new];
+    [_touchVisSwitch addTarget:self action:@selector(touchVisChanged) forControlEvents:UIControlEventValueChanged];
+    UILabel *visLbl = [UILabel new];
+    visLbl.text = qtext(@"显示触控按键", @"Show touch controls");
+    visLbl.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+    visLbl.textColor = [UIColor colorWithWhite:0.92 alpha:1];
+    UIStackView *visRow = [[UIStackView alloc] initWithArrangedSubviews:@[visLbl, _touchVisSwitch]];
+    visRow.alignment = UIStackViewAlignmentCenter;
+    visRow.distribution = UIStackViewDistributionEqualSpacing;
+    [stack addArrangedSubview:visRow];
+
+    _opacityValueLabel = [UILabel new];
+    _opacityValueLabel.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightRegular];
+    _opacityValueLabel.textColor = [UIColor colorWithWhite:0.85 alpha:1];
+    [stack addArrangedSubview:_opacityValueLabel];
+    _opacitySlider = [UISlider new];
+    _opacitySlider.minimumValue = 0.15f;
+    _opacitySlider.maximumValue = 0.90f;
+    [_opacitySlider addTarget:self action:@selector(opacityChanged) forControlEvents:UIControlEventValueChanged];
+    [stack addArrangedSubview:_opacitySlider];
+
+    _scaleValueLabel = [UILabel new];
+    _scaleValueLabel.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightRegular];
+    _scaleValueLabel.textColor = [UIColor colorWithWhite:0.85 alpha:1];
+    [stack addArrangedSubview:_scaleValueLabel];
+    _scaleSlider = [UISlider new];
+    _scaleSlider.minimumValue = 0.75f;
+    _scaleSlider.maximumValue = 1.35f;
+    [_scaleSlider addTarget:self action:@selector(scaleChanged) forControlEvents:UIControlEventValueChanged];
+    [stack addArrangedSubview:_scaleSlider];
+
+    _layoutSeg = [[UISegmentedControl alloc] initWithItems:@[
+        qtext(@"标准", @"Default"), qtext(@"紧凑", @"Compact"), qtext(@"贴边", @"Edge")
+    ]];
+    _layoutSeg.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    [_layoutSeg addTarget:self action:@selector(layoutChanged) forControlEvents:UIControlEventValueChanged];
+    [stack addArrangedSubview:_layoutSeg];
+
+#if !SHELL_PORT
+    UIButtonConfiguration *shotCfg = [UIButtonConfiguration tintedButtonConfiguration];
+    shotCfg.title = qtext(@"截屏保存到相册", @"Take Screenshot");
+    shotCfg.image = [UIImage systemImageNamed:@"camera.fill"];
+    shotCfg.imagePadding = 8;
+    shotCfg.cornerStyle = UIButtonConfigurationCornerStyleMedium;
+    UIButton *shotBtn = [UIButton buttonWithConfiguration:shotCfg primaryAction:[UIAction actionWithHandler:^(UIAction *a) {
+        (void)a; [weakSelf screenshotTapped];
+    }]];
+    [stack addArrangedSubview:shotBtn];
+#endif
+
+    [self syncControls];
+    [self refreshTelemetry];
+    _timer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
+        (void)t; [weakSelf refreshTelemetry];
+    }];
+    return self;
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window) [self syncControls];
+}
+
+- (UILabel *)sectionLabel:(NSString *)text {
+    UILabel *l = [UILabel new];
+    l.text = text;
+    l.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    l.textColor = [UIColor colorWithWhite:0.65 alpha:1];
+    return l;
+}
+
+- (void)syncControls {
+#if !SHELL_PORT
+    int maxHz = quick_screen_max_hz(self);
+    [_fpsSeg setEnabled:(maxHz >= 120) forSegmentAtIndex:1];
+    [_fpsSeg setEnabled:(maxHz >= 120) forSegmentAtIndex:3];
+    int curFps = quick_current_fps();
+    _fpsSeg.selectedSegmentIndex = curFps == 30 ? 0 : curFps == 40 ? 1 : curFps >= 100 ? 3 : 2;
+#endif
+    int hud = fps_overlay_hud_mode();
+    NSInteger hudIdx = 3;
+    for (NSInteger i = 0; i < (NSInteger)(sizeof kQuickHudModes / sizeof *kQuickHudModes); i++)
+        if (kQuickHudModes[i] == hud) { hudIdx = i; break; }
+    _hudSeg.selectedSegmentIndex = hudIdx;
+
+    const char *hidEnv = getenv("TOTK_TOUCH_HIDDEN");
+    BOOL hidden = (hidEnv && *hidEnv) ? (strcmp(hidEnv, "0") != 0) : [NSUserDefaults.standardUserDefaults boolForKey:@"TOTK_TOUCH_HIDDEN"];
+    _touchVisSwitch.on = !hidden;
+
+    float opacity = (float)quick_read_touch_float("TOTK_TOUCH_OPACITY", @"TOTK_TOUCH_OPACITY", 0.32, 0.15, 0.90);
+    _opacitySlider.value = opacity;
+    _opacityValueLabel.text = [NSString stringWithFormat:qtext(@"透明度：%.0f%%", @"Opacity: %.0f%%"), opacity * 100.0f];
+
+    float scale = (float)quick_read_touch_float("TOTK_TOUCH_SCALE", @"TOTK_TOUCH_SCALE", 1.0, 0.75, 1.35);
+    _scaleSlider.value = scale;
+    _scaleValueLabel.text = [NSString stringWithFormat:qtext(@"按键大小：%.0f%%", @"Button scale: %.0f%%"), scale * 100.0f];
+
+    const char *layEnv = getenv("TOTK_TOUCH_LAYOUT");
+    NSString *layout = (layEnv && *layEnv) ? @(layEnv) : [NSUserDefaults.standardUserDefaults stringForKey:@"TOTK_TOUCH_LAYOUT"];
+    _layoutSeg.selectedSegmentIndex = [layout isEqualToString:@"compact"] ? 1 : [layout isEqualToString:@"edge"] ? 2 : 0;
+}
+
+- (void)refreshTelemetry {
+    int fps = fps_overlay_value();
+    int thermal = dm_thermal_now();
+    if (thermal < 0) thermal = (int)NSProcessInfo.processInfo.thermalState;
+    double memMB = quick_phys_footprint_mb();
+    NSString *fpsStr = fps >= 0 ? [NSString stringWithFormat:@"%d", fps] : @"--";
+    NSString *memStr = memMB >= 0 ? [NSString stringWithFormat:@"%.0f MiB", memMB] : @"--";
+    NSString *line = [NSString stringWithFormat:@"FPS %@ · %@ · %@", fpsStr, quick_thermal_label(thermal), memStr];
+#if !SHELL_PORT
+    float edr = front_hdr_headroom();
+    if (edr > 1.01f) line = [line stringByAppendingFormat:@" · HDR %.1fx", edr];
+#endif
+    _telemetryLabel.text = line;
+}
+
+#if !SHELL_PORT
+- (void)fpsChanged {
+    static const int rates[] = {30, 40, 60, 120};
+    NSInteger idx = _fpsSeg.selectedSegmentIndex;
+    if (idx < 0 || idx >= 4) return;
+    quick_apply_fps(rates[idx]);
+}
+
+- (void)screenshotTapped {
+    [self dismissTapped];
+    if (runtime_capture_press) runtime_capture_press();
+}
+#endif
+
+- (void)hudChanged {
+    NSInteger idx = _hudSeg.selectedSegmentIndex;
+    if (idx < 0 || idx >= (NSInteger)(sizeof kQuickHudModes / sizeof *kQuickHudModes)) return;
+    int mode = kQuickHudModes[idx];
+    fps_overlay_set_hud_mode(mode);
+    [NSUserDefaults.standardUserDefaults setObject:[NSString stringWithFormat:@"%d", mode] forKey:@"TOTK_HUD_MODE"];
+}
+
+- (void)touchVisChanged {
+    BOOL hidden = !_touchVisSwitch.on;
+    setenv("TOTK_TOUCH_HIDDEN", hidden ? "1" : "0", 1);
+    [NSUserDefaults.standardUserDefaults setBool:hidden forKey:@"TOTK_TOUCH_HIDDEN"];
+    [NSNotificationCenter.defaultCenter postNotificationName:kQuickTouchChangedNotification object:nil];
+}
+
+- (void)opacityChanged {
+    float v = fminf(0.90f, fmaxf(0.15f, _opacitySlider.value));
+    NSString *s = [NSString stringWithFormat:@"%.2f", v];
+    _opacityValueLabel.text = [NSString stringWithFormat:qtext(@"透明度：%.0f%%", @"Opacity: %.0f%%"), v * 100.0f];
+    setenv("TOTK_TOUCH_OPACITY", s.UTF8String, 1);
+    [NSUserDefaults.standardUserDefaults setObject:s forKey:@"TOTK_TOUCH_OPACITY"];
+    [NSNotificationCenter.defaultCenter postNotificationName:kQuickTouchChangedNotification object:nil];
+}
+
+- (void)scaleChanged {
+    float v = fminf(1.35f, fmaxf(0.75f, _scaleSlider.value));
+    NSString *s = [NSString stringWithFormat:@"%.2f", v];
+    _scaleValueLabel.text = [NSString stringWithFormat:qtext(@"按键大小：%.0f%%", @"Button scale: %.0f%%"), v * 100.0f];
+    setenv("TOTK_TOUCH_SCALE", s.UTF8String, 1);
+    [NSUserDefaults.standardUserDefaults setObject:s forKey:@"TOTK_TOUCH_SCALE"];
+    [NSNotificationCenter.defaultCenter postNotificationName:kQuickTouchChangedNotification object:nil];
+}
+
+- (void)layoutChanged {
+    static NSString *const layouts[] = {@"default", @"compact", @"edge"};
+    NSInteger idx = _layoutSeg.selectedSegmentIndex;
+    if (idx < 0 || idx >= 3) return;
+    NSString *val = layouts[idx];
+    setenv("TOTK_TOUCH_LAYOUT", val.UTF8String, 1);
+    [NSUserDefaults.standardUserDefaults setObject:val forKey:@"TOTK_TOUCH_LAYOUT"];
+    [NSNotificationCenter.defaultCenter postNotificationName:kQuickTouchChangedNotification object:nil];
+}
+
+- (void)stopTimer { [_timer invalidate]; _timer = nil; }
+- (void)dismissTapped { [self stopTimer]; if (self.onDismiss) self.onDismiss(); }
+- (void)dealloc { [_timer invalidate]; }
+@end
+
+@class TOTKGameController;
+static __weak TOTKGameController *g_game_controller;
+static void quick_settings_toggle_main(void);
+
+void runtime_settings_toggle(void) {
+    if (NSThread.isMainThread) quick_settings_toggle_main();
+    else dispatch_async(dispatch_get_main_queue(), ^{ quick_settings_toggle_main(); });
+}
 void runtime_settings_page(int page) { (void)page; }
 void runtime_settings_press(int n) { (void)n; }
 #if !TARGET_OS_VISION
@@ -298,20 +707,22 @@ static void apply_display_settings(void);   // below, next to the pane helpers i
 @interface TOTKMetalView : UIView @end
 @implementation TOTKMetalView
 + (Class)layerClass { return CAMetalLayer.class; }
-#if TARGET_OS_VISION
 - (void)layoutSubviews { [super layoutSubviews]; runtime_ios_sync_drawable(self); }
-#endif
+- (void)didMoveToWindow { [super didMoveToWindow]; if (self.window) runtime_ios_sync_drawable(self); }
 - (void)safeAreaInsetsDidChange { [super safeAreaInsetsDidChange]; runtime_ios_sync_safe_area(self); }   // the HUD boxes keep out of the notch
 @end
 
 @interface TOTKGameController : UIViewController <UIDocumentPickerDelegate>
 @property(nonatomic,strong) TOTKMetalView *gameView;
+@property(nonatomic,strong) TOTKQuickDrawerView *quickDrawer;
 @property(nonatomic,copy) void (^afterCloudPick)(void);   // the rest of the start, when the picker was opened before it
 - (void)pickCloudFolderThen:(void (^)(void))then;
+- (void)toggleQuickSettings;
 @end
 @implementation TOTKGameController
 - (void)viewDidLoad {
     [super viewDidLoad];
+    g_game_controller = self;
     self.view.backgroundColor = UIColor.blackColor;
     self.gameView = [[TOTKMetalView alloc] initWithFrame:self.view.bounds];
     self.gameView.autoresizingMask = UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;
@@ -324,6 +735,27 @@ static void apply_display_settings(void);   // below, next to the pane helpers i
     [self.view addSubview:self.gameView];
     runtime_ios_attach_layer((CAMetalLayer *)self.gameView.layer, self.gameView);
     TOTKTouchPad *pad=[[TOTKTouchPad alloc] initWithFrame:self.view.bounds];pad.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;[self.view addSubview:pad];
+}
+- (void)toggleQuickSettings {
+    if (self.quickDrawer) {
+        TOTKQuickDrawerView *drawer = self.quickDrawer;
+        self.quickDrawer = nil;
+        [drawer stopTimer];
+        [UIView animateWithDuration:0.18 animations:^{ drawer.alpha = 0; } completion:^(BOOL finished) {
+            (void)finished; [drawer removeFromSuperview];
+        }];
+        return;
+    }
+    TOTKQuickDrawerView *drawer = [[TOTKQuickDrawerView alloc] initWithFrame:self.view.bounds];
+    drawer.alpha = 0;
+    __weak TOTKGameController *weakSelf = self;
+    drawer.onDismiss = ^{
+        TOTKGameController *strongSelf = weakSelf;
+        if (strongSelf && strongSelf.quickDrawer) [strongSelf toggleQuickSettings];
+    };
+    self.quickDrawer = drawer;
+    [self.view addSubview:drawer];
+    [UIView animateWithDuration:0.18 animations:^{ drawer.alpha = 1; }];
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
@@ -393,7 +825,7 @@ static void apply_display_settings(void);   // below, next to the pane helpers i
 /* The Settings switch "自动贡献着色器" (Settings.bundle TOTK_CONTRIBUTE_SHADERS) and the start-up question share one
    choice (totk_contrib_upload.h): once the switch has a value, it decides; an answer to the question sets the switch. */
 static NSString *const ContributeKey = @"TOTK_CONTRIBUTE_SHADERS";
-static void contrib_settings_sync(NSString *contrib) {
+__attribute__((unused)) static void contrib_settings_sync(NSString *contrib) {
 #if defined(GAME_ACNH) || defined(GAME_PLA) || defined(GAME_MK8DX) || defined(GAME_RDR) || defined(GAME_AOCX)   // no shader inbox (Pokémon Legends: Arceus, Mario Kart 8 Deluxe, Red Dead Redemption and Age of Calamity: their rows stay in Documents, as Animal Crossing's) (games/acnh/third_party/COPIES.md: its totk_contrib_upload.h keeps the identity part only)
     (void)contrib;
 #else
@@ -546,6 +978,11 @@ static void contrib_settings_sync(NSString *contrib) {
 - (BOOL)prefersStatusBarHidden { return YES; }
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
 @end
+
+static void quick_settings_toggle_main(void) {
+    TOTKGameController *vc = g_game_controller;
+    if (vc) [vc toggleQuickSettings];
+}
 
 /* iOS 27 ends apps linked against its SDK that keep the window in the app delegate (UIKit traps in
    _UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption at launch), so the window belongs to a window scene. */
@@ -746,7 +1183,10 @@ static void apply_settings(void) {
     for (NSString *key in defaults) {
         id value = [d objectForKey:key];
         if ([value isKindOfClass:NSNumber.class]) {
-            setenv(key.UTF8String, [value boolValue] ? "1" : "0", 0);
+            if (CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID())
+                setenv(key.UTF8String, [value boolValue] ? "1" : "0", 0);
+            else
+                setenv(key.UTF8String, [value stringValue].UTF8String, 0);
         } else if ([value isKindOfClass:NSString.class] && [value length] && [value length] < 64) {
             /* services.c takes a language code of up to 7 bytes and runtime_fails on a longer one. */
             if ([key isEqualToString:@"TOTK_LANG"] && [value length] > 7) continue;
@@ -809,6 +1249,13 @@ static void apply_settings(void) {
     // Controller input does not reset the idle timer; auto-lock would suspend the game mid-play or mid shader import.
     application.idleTimerDisabled = YES;
     audio_observe();
+#if defined(GAME_TOTK2)
+    mng_active_start(@"tk2", mng_active_version());
+#elif defined(GAME_BOTW2)
+    mng_active_start(@"bw2", mng_active_version());
+#elif defined(GAME_BOTW)
+    mng_active_start(@"botw", mng_active_version());
+#else
 #ifdef GAME_INBOX_ID   /* the day's report of active players (mng_active.h; off in the Settings app's pane) */
     mng_active_start(@GAME_INBOX_ID, mng_active_version());
 #elif defined(GAME_ACNH)
@@ -819,6 +1266,7 @@ static void apply_settings(void) {
     mng_active_start(@"pla", mng_active_version());    /* the id of its Mac app (games/pla/app/launcher.m) */
 #else
     mng_active_start(@"totk", mng_active_version());
+#endif
 #endif
     /* The Mac launcher passes the preferred language as TOTK_LOCALE (PR #97); "zh-Hans-CN" maps to zh-Hans in services.c. */
     NSString *preferred = NSLocale.preferredLanguages.firstObject;
