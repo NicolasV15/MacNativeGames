@@ -174,13 +174,27 @@ void runtime_front_text_test(const char *op,const char *text){(void)text;fprintf
    the screen's real maximumFramesPerSecond so 60 Hz panels stay at 60. */
 #define TOTK_IOS_LINK_HZ 60
 static _Atomic int g_ios_link_hz = TOTK_IOS_LINK_HZ;
+#if !TARGET_OS_VISION
+static _Atomic int g_ios_screen_max_hz = TOTK_IOS_LINK_HZ;
+#endif
 static int ios_screen_max_hz(void) {
 #if TARGET_OS_VISION
     return TOTK_IOS_LINK_HZ;
 #else
     UIScreen *scr = ios_screen_for(hostView);
     int s = (int)scr.maximumFramesPerSecond;
-    return s > 0 ? s : TOTK_IOS_LINK_HZ;
+    int hz = s > 0 ? s : TOTK_IOS_LINK_HZ;
+    atomic_store_explicit(&g_ios_screen_max_hz, hz, memory_order_relaxed);
+    return hz;
+#endif
+}
+int front_host_screen_max_hz(void) {
+#if TARGET_OS_VISION
+    return TOTK_IOS_LINK_HZ;
+#else
+    if (NSThread.isMainThread) return ios_screen_max_hz();
+    int cached = atomic_load_explicit(&g_ios_screen_max_hz, memory_order_relaxed);
+    return cached > 0 ? cached : TOTK_IOS_LINK_HZ;
 #endif
 }
 static int ios_wanted_link_hz(void) {
@@ -233,6 +247,7 @@ void runtime_ios_sync_drawable(UIView *host){
  UIScreen *scr=ios_screen_for(host);
  CGFloat s=scr.nativeScale>0?scr.nativeScale:1;
  ios_hdr_update(host);
+ (void)ios_screen_max_hz();
 #endif
  metalLayer.contentsScale=s;
  /* TOTK_IOS_DRAWABLE_H (default 720; 0 = native pixels): build the drawable this many pixels tall at the view's aspect, so the

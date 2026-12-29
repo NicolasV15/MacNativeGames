@@ -128,6 +128,16 @@ const char *mfx_mode_name(int m) {
     static const char *const names[MFX_NMODES] = {"off", "30+30 (the game at 30 fps)", "40+40 (the game at 40 fps)", "50+50 (the game at 50 fps)", "uncapped (every game frame interpolated)", "60+60 (the game at 60 fps)"};
     return m >= 0 && m < MFX_NMODES ? names[m] : "?";
 }
+#if TARGET_OS_IPHONE
+static int mfx_ios_gpu_supported(id<MTLDevice> dev) {
+    if (!dev) dev = MTLCreateSystemDefaultDevice();
+    if (!dev) return 0;
+    if (@available(iOS 26.0, *))
+        return [MTLFXFrameInterpolatorDescriptor supportsDevice:dev]
+            && [MTLFXFrameInterpolatorDescriptor supportsMetal4FX:dev];
+    return 0;
+}
+#endif
 static void mfx_init(void) {
     const char *e = getenv("TOTK_MFX"); int v;
     if (!e || !*e || !strcmp(e, "0")) v = MFX_OFF;
@@ -137,6 +147,12 @@ static void mfx_init(void) {
     else if (!strcmp(e, "interpmax")) v = MFX_MAX;
     else if (!strcmp(e, "interp60")) v = MFX_60;
     else MDIE("TOTK_MFX must be interp30, interp40, interp50 (interp), interp60, interpmax or 0, got %s", e);
+#if TARGET_OS_IPHONE
+    if (v != MFX_OFF && !mfx_ios_gpu_supported(nil)) {
+        MLOG("WARNING: TOTK_MFX=%s requested on an unsupported GPU; falling back to frame interpolation disabled", e);
+        v = MFX_OFF;
+    }
+#endif
     atomic_store(&g_req, v); atomic_store(&g_on, v);
     if (v) MLOG("TOTK_MFX=%s: MetalFX frame interpolation, %s", e, mfx_mode_name(v));
 }
@@ -150,6 +166,12 @@ void mfx_set(int m) {
     pthread_once(&g_once, mfx_init);
     if (m >= MFX_NMODES) { MLOG("[flag] mfx_interp takes 0..%d (-1 cycles), got %d", MFX_NMODES - 1, m); return; }
     int v = m < 0 ? (atomic_load(&g_req) + 1) % MFX_NMODES : m;
+#if TARGET_OS_IPHONE
+    if (v != MFX_OFF && !mfx_ios_gpu_supported(g.dev)) {
+        MLOG("WARNING: MetalFX frame interpolation (%s) unsupported on this GPU; staying disabled", mfx_mode_name(v));
+        v = MFX_OFF;
+    }
+#endif
     atomic_store(&g_req, v);
     MLOG("[flag] mfx_interp = %d: %s (from the next game frame)", v, mfx_mode_name(v));
 }
@@ -217,12 +239,16 @@ static void ensure_fi(NSUInteger iw, NSUInteger ih) {
         d.depthTextureFormat = MTLPixelFormatDepth32Float; d.motionTextureFormat = MTLPixelFormatRG16Float; d.uiTextureFormat = MTLPixelFormatRGBA16Float;
         d.inputWidth = iw; d.inputHeight = ih; d.outputWidth = g.out_w; d.outputHeight = g.out_h;
         id<MTL4Compiler> comp = [g.dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&e];
-#if defined(GAME_SPLR) && !TARGET_OS_IPHONE
-        if (comp && [MTLFXFrameInterpolatorDescriptor supportsMetal4FX:g.dev])
+#if (defined(GAME_SPLR) && !TARGET_OS_IPHONE) || TARGET_OS_IPHONE
+        if (comp && [MTLFXFrameInterpolatorDescriptor supportsDevice:g.dev]
+                 && [MTLFXFrameInterpolatorDescriptor supportsMetal4FX:g.dev])
             g.fi = [d newFrameInterpolatorWithDevice:g.dev compiler:comp];
         if (!g.fi) {
-            MLOG("MetalFX frame interpolation unavailable for %lux%lu, continuing with rendered frames",
-                 (unsigned long)iw, (unsigned long)ih);
+            MLOG("WARNING: MetalFX frame interpolation unavailable for %lux%lu -> %lux%lu (compiler=%s, supported=%d/%d), continuing with rendered frames",
+                 (unsigned long)iw, (unsigned long)ih, (unsigned long)g.out_w, (unsigned long)g.out_h,
+                 comp ? "ok" : (e ? e.localizedDescription.UTF8String : "nil"),
+                 (int)[MTLFXFrameInterpolatorDescriptor supportsDevice:g.dev],
+                 (int)[MTLFXFrameInterpolatorDescriptor supportsMetal4FX:g.dev]);
             mfx_set(MFX_OFF);
             return;
         }
@@ -327,8 +353,14 @@ int mfx_frame_prepare(double frame_s) {
         g.prev_ok = g.hist_ok = 0; return -1;
     }
     ensure_fi(depth.width, depth.height);
-#if defined(GAME_SPLR) && !TARGET_OS_IPHONE
-    if (!g.fi) { g.prev_ok = g.hist_ok = 0; return -1; }
+#if (defined(GAME_SPLR) && !TARGET_OS_IPHONE) || TARGET_OS_IPHONE
+    if (!g.fi) {
+        g.prev_ok = g.hist_ok = 0;
+#ifdef MFX_MOVING
+        mov_end(0);
+#endif
+        return -1;
+    }
 #endif
     if (!g.prev_ok || camera_cut()) {
         if (g.prev_ok) g.skip_cut++; else g.skip_first++;

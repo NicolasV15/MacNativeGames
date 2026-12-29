@@ -11,6 +11,10 @@ void runtime_settings_toggle(void);
 int nvn_fps_lock(void);
 void nvn_fps_lock_set(int fps);
 int front_display_link_hz(void);
+void runtime_ios_sync_link_hz(void);
+void mtl_mfx_interp_set(int mode);
+void mtl_present_hz_refresh(void);
+BOOL totk_ios_present_hz_external(void);
 
 static int touch_current_fps(void) {
     if (runtime_phone_fps() == 30) return 30;
@@ -288,16 +292,28 @@ static BOOL touch_read_hidden(void) {
     int fps = link >= 120
         ? (cur == 30 ? 40 : cur == 40 ? 60 : cur == 60 ? 120 : 30)
         : totk_frame_button_target(cur == 30);
+    unsetenv("TOTK_MFX");
+    mtl_mfx_interp_set(0);
+    if (!totk_ios_present_hz_external()) unsetenv("DM_PRESENT_HZ");
     if (fps == 30) {
+        unsetenv("TOTK_FPS_LOCK");
         nvn_fps_lock_set(0);
         runtime_phone_fps_set(30);
     } else if (fps == 40 || (fps == 60 && link >= 120)) {
+        char buf[16];
+        snprintf(buf, sizeof buf, "%d", fps);
+        setenv("TOTK_FPS_LOCK", buf, 1);
+        if (fps == 40) setenv("TOTK_IOS_MAX_HZ", "120", 1);
         runtime_phone_fps_set(60);
         nvn_fps_lock_set(fps);
     } else {
+        unsetenv("TOTK_FPS_LOCK");
+        if (fps == 120) setenv("TOTK_IOS_MAX_HZ", "120", 1);
         nvn_fps_lock_set(0);
         runtime_phone_fps_set(60);
     }
+    runtime_ios_sync_link_hz();
+    mtl_present_hz_refresh();
 #ifdef GAME_NS2
 #if !defined(GAME_TOTK2) && !defined(GAME_BOTW2)
     [NSUserDefaults.standardUserDefaults setObject:fps == 30 ? @"30" : @"60" forKey:@"TOTK_PHONE_FPS"];

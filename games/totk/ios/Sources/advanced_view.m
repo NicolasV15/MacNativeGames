@@ -1,9 +1,14 @@
 #import "advanced_view.h"
 #import <GameController/GameController.h>
+#include <TargetConditionals.h>
 #include "picture_settings.h"
 #include "port_features.h"
 #include "totk_ui_lang.h"
 #include "fps_overlay.h"   /* the overlay modes (shared), as the Mac panel's "性能信息" row */
+#if !SHELL_PORT && !TARGET_OS_VISION
+#import <Metal/Metal.h>
+#import <MetalFX/MetalFX.h>
+#endif
 
 static NSString *T(NSString *z, NSString *e) { return totk_ui_zh() ? z : e; }
 #if defined(GAME_TOTK2) || defined(GAME_BOTW2)
@@ -12,11 +17,25 @@ static const unsigned SCENE_WIDTHS[] = {0, 2560, 1920, 1600, 1280, 960, 800, 640
 static const unsigned SCENE_WIDTHS[] = {0, 1920, 1600, 1280, 960, 800, 640};   /* 0: automatic */
 #endif
 #if !SHELL_PORT
+int front_host_screen_max_hz(void);
 static BOOL screen_has_120hz(void) {
 #if TARGET_OS_VISION
     return NO;
 #else
-    return UIScreen.mainScreen.maximumFramesPerSecond >= 120;
+    return front_host_screen_max_hz() >= 120;
+#endif
+}
+static BOOL mfx_interp_supported(void) {
+#if TARGET_OS_VISION
+    return NO;
+#else
+    if (@available(iOS 26.0, *)) {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        return dev != nil
+            && [MTLFXFrameInterpolatorDescriptor supportsDevice:dev]
+            && [MTLFXFrameInterpolatorDescriptor supportsMetal4FX:dev];
+    }
+    return NO;
 #endif
 }
 #endif
@@ -109,7 +128,7 @@ static const unsigned SCENE_COUNT = sizeof SCENE_WIDTHS / sizeof *SCENE_WIDTHS;
     [self add:T(@"帧率", @"Frame rate") control:_fps rows:rows controls:controls];
 #endif
 #if !SHELL_PORT
-    if (screen_has_120hz()) {
+    if (screen_has_120hz() && mfx_interp_supported()) {
         _mfxInterp = [self segments:@[T(@"关", @"Off"), @"40→80", @"60→120", T(@"不限", @"Max")] action:@selector(mfxInterpChanged)];
         [self add:T(@"MetalFX 补帧", @"MetalFX interp") control:_mfxInterp rows:rows controls:controls];
     }

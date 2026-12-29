@@ -4120,11 +4120,15 @@ static int uncapped_cap(int scr) {
 #endif
     return v < 30 ? 30 : v > UNCAPPED_HZ ? UNCAPPED_HZ : v;
 }
+static _Atomic int g_cfg_dirty;
+void nvn_present_hz_refresh(void) { atomic_store_explicit(&g_cfg_dirty, 1, memory_order_release); }
 void nvn_present_config(int hz, int display_mode) { g_hz = g_paced_hz = hz; g_display_mode = display_mode; g_cfg_scr = -1; }
 static void present_cfg(const win_t *o) {
-    /* again when the window moved to a display with another refresh rate (mtl_display_hz follows the window) */
-    if (g_hz >= 0 && (g_cfg_scr < 0 || mtl_link_hz() == g_cfg_scr)) return;
-    if (g_hz >= 0) LOG("[nvn] 显示器刷新率变了（%d -> %d Hz）：重新设出图节拍 | the window's display changed refresh rate: pacing set again", g_cfg_scr, mtl_link_hz());
+    /* again when the window moved to a display with another refresh rate (mtl_display_hz follows the window) or
+       when live FPS controls invalidated cached DM_PRESENT_HZ / display link pacing (nvn_present_hz_refresh). */
+    int dirty = atomic_exchange_explicit(&g_cfg_dirty, 0, memory_order_acq_rel);
+    if (g_hz >= 0 && !dirty && (g_cfg_scr < 0 || mtl_link_hz() == g_cfg_scr)) return;
+    if (g_hz >= 0 && mtl_link_hz() != g_cfg_scr) LOG("[nvn] 显示器刷新率变了（%d -> %d Hz）：重新设出图节拍 | the window's display changed refresh rate: pacing set again", g_cfg_scr, mtl_link_hz());
     // 有窗口仍缺省 display 间隔模式；无窗口缺省 game 模式。环境变量可覆盖固定 60 Hz。
     // With a window the default is still display interval mode; without a window the default is game mode. Environment variables can override the fixed 60 Hz.
     int scr = mtl_link_hz(); g_cfg_scr = scr;

@@ -179,6 +179,8 @@
 		<dict>
 			<key>FooterText</key>
 			<string>在支援 HDR 的 OLED 螢幕上啟用 16 位元浮點延伸動態範圍輸出，預設關閉。重新啟動遊戲後生效 · Enables 16-bit floating-point Extended Dynamic Range output on HDR-capable OLED displays; off by default. Takes effect after relaunching the game</string>
+			<key>TOTKApp</key>
+			<string>zelda_hdr</string>
 			<key>Title</key>
 			<string>高動態範圍 · HDR / EDR</string>
 			<key>Type</key>
@@ -189,6 +191,8 @@
 			<false/>
 			<key>Key</key>
 			<string>TOTK_HDR</string>
+			<key>TOTKApp</key>
+			<string>zelda_hdr</string>
 			<key>TOTKPhone</key>
 			<true/>
 			<key>Title</key>

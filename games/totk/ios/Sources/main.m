@@ -42,6 +42,8 @@ void nvn_fps_lock_set(int fps);
 #endif
 static char *host_argv[3];
 static BOOL outputResolutionFromEnvironment;
+static BOOL presentHzFromEnvironment;
+BOOL totk_ios_present_hz_external(void) { return presentHzFromEnvironment; }
 static NSString *g_no_game_data;   // set when there is no RomFS image to play from (didFinishLaunching)
 static NSString *g_seed_pack, *g_seed_unpack_to;   // a pushed shader pack to unpack before the game starts (seed_unpack)
 static NSString *g_seed_dir;       // the startup shaders' folder (game_data_ready): the app's own, or the one pushed
@@ -294,7 +296,10 @@ int dm_thermal_now(void);
 #if !SHELL_PORT
 int nvn_fps_lock(void);
 int front_display_link_hz(void);
+int front_host_screen_max_hz(void);
 float front_hdr_headroom(void);
+void mtl_mfx_interp_set(int mode);
+void mtl_present_hz_refresh(void);
 #endif
 
 static NSString *const kQuickTouchChangedNotification = @"TOTKTouchPadConfigDidChange";
@@ -349,14 +354,12 @@ static int quick_screen_max_hz(UIView *view) {
     return 60;
 #else
     UIScreen *scr = view.window.screen ?: view.window.windowScene.screen;
-    if (!scr) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        scr = UIScreen.mainScreen;
-#pragma clang diagnostic pop
+    if (scr) {
+        int hz = (int)scr.maximumFramesPerSecond;
+        if (hz > 0) return hz;
     }
-    int hz = (int)scr.maximumFramesPerSecond;
-    return hz > 0 ? hz : 60;
+    int hostHz = front_host_screen_max_hz();
+    return hostHz > 0 ? hostHz : 60;
 #endif
 }
 
@@ -369,6 +372,9 @@ static int quick_current_fps(void) {
 }
 
 static void quick_apply_fps(int fps) {
+    unsetenv("TOTK_MFX");
+    mtl_mfx_interp_set(0);
+    if (!presentHzFromEnvironment) unsetenv("DM_PRESENT_HZ");
     if (fps == 30) {
         unsetenv("TOTK_FPS_LOCK");
         setenv("TOTK_IOS_MAX_HZ", "60", 1);
@@ -380,7 +386,7 @@ static void quick_apply_fps(int fps) {
         runtime_phone_fps_set(60);
         nvn_fps_lock_set(40);
     } else if (fps == 120) {
-        setenv("TOTK_FPS_LOCK", "120", 1);
+        unsetenv("TOTK_FPS_LOCK");
         setenv("TOTK_IOS_MAX_HZ", "120", 1);
         runtime_phone_fps_set(60);
         nvn_fps_lock_set(0);
@@ -391,6 +397,7 @@ static void quick_apply_fps(int fps) {
         runtime_phone_fps_set(60);
     }
     runtime_ios_sync_link_hz();
+    mtl_present_hz_refresh();
 #if defined(GAME_NS2) && !defined(GAME_TOTK2) && !defined(GAME_BOTW2)
     [NSUserDefaults.standardUserDefaults setObject:(fps == 30 ? @"30" : @"60") forKey:@"TOTK_PHONE_FPS"];
 #endif
@@ -402,6 +409,7 @@ static const int kQuickHudModes[] = {HUD_MODE_OFF, HUD_MODE_BARE, HUD_MODE_MINIM
 
 @interface TOTKQuickDrawerView : UIView
 @property(nonatomic,copy) void (^onDismiss)(void);
+- (instancetype)initWithFrame:(CGRect)frame hostView:(UIView *)hostView;
 - (void)refreshTelemetry;
 - (void)stopTimer;
 @end
@@ -411,6 +419,7 @@ static const int kQuickHudModes[] = {HUD_MODE_OFF, HUD_MODE_BARE, HUD_MODE_MINIM
     UILabel *_opacityValueLabel;
     UILabel *_scaleValueLabel;
 #if !SHELL_PORT
+    __weak UIView *_hostView;
     UISegmentedControl *_fpsSeg;
 #endif
     UISegmentedControl *_hudSeg;
@@ -422,7 +431,16 @@ static const int kQuickHudModes[] = {HUD_MODE_OFF, HUD_MODE_BARE, HUD_MODE_MINIM
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
+    return [self initWithFrame:frame hostView:nil];
+}
+
+- (instancetype)initWithFrame:(CGRect)frame hostView:(UIView *)hostView {
     if (!(self = [super initWithFrame:frame])) return nil;
+#if !SHELL_PORT
+    _hostView = hostView;
+#else
+    (void)hostView;
+#endif
     self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.35];
 
@@ -584,7 +602,7 @@ static const int kQuickHudModes[] = {HUD_MODE_OFF, HUD_MODE_BARE, HUD_MODE_MINIM
 
 - (void)syncControls {
 #if !SHELL_PORT
-    int maxHz = quick_screen_max_hz(self);
+    int maxHz = quick_screen_max_hz(self.window ? self : _hostView);
     [_fpsSeg setEnabled:(maxHz >= 120) forSegmentAtIndex:1];
     [_fpsSeg setEnabled:(maxHz >= 120) forSegmentAtIndex:3];
     int curFps = quick_current_fps();
@@ -746,7 +764,7 @@ static void apply_display_settings(void);   // below, next to the pane helpers i
         }];
         return;
     }
-    TOTKQuickDrawerView *drawer = [[TOTKQuickDrawerView alloc] initWithFrame:self.view.bounds];
+    TOTKQuickDrawerView *drawer = [[TOTKQuickDrawerView alloc] initWithFrame:self.view.bounds hostView:(self.gameView ?: self.view)];
     drawer.alpha = 0;
     __weak TOTKGameController *weakSelf = self;
     drawer.onDismiss = ^{
@@ -1284,6 +1302,7 @@ static void apply_settings(void) {
     if (debugLog) { if (freopen(log.fileSystemRepresentation,"w",stderr)) setvbuf(stderr,NULL,_IOLBF,0); setenv("TOTK_UW_CATALOG","1",0); }
     else { [fm removeItemAtPath:log error:nil]; if (freopen("/dev/null","w",stderr)) setvbuf(stderr,NULL,_IOFBF,1<<16); }
     outputResolutionFromEnvironment=getenv("TOTK_OUTPUT_RES")!=NULL;
+    presentHzFromEnvironment=getenv("DM_PRESENT_HZ")!=NULL;
     apply_settings();
     setenv("TOTK_ROMFS",[res stringByAppendingPathComponent:@"romfs"].fileSystemRepresentation,1);
     setenv("TOTK_GAME_DATA",[res stringByAppendingPathComponent:@"game-data"].fileSystemRepresentation,1);   // runtime/game_data.h

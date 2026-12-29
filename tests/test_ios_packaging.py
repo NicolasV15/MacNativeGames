@@ -220,6 +220,22 @@ class PicturePane(unittest.TestCase):
                         self.assertLess(i + 1, len(specs))
                         self.assertNotEqual(specs[i + 1].get('Type'), 'PSGroupSpecifier')
 
+    def test_hdr_row_only_in_native_zelda_panes(self):
+        for app in ('totk', 'botw'):
+            with self.subTest(app=app):
+                pane = build_ipa.pane_for(self.root(), app)
+                self.assertIn('TOTK_HDR', self.keys(pane))
+        for app in ('ns2', 'acnh', 'odyssey', 'pla', 'mk8dx', 'rdr', 'aocx'):
+            with self.subTest(app=app):
+                pane = build_ipa.bananza_pane(self.root()) if app == 'ns2' else build_ipa.pane_for(self.root(), app)
+                self.assertNotIn('TOTK_HDR', self.keys(pane))
+                specs = pane['PreferenceSpecifiers']
+                self.assertFalse(any('HDR' in (s.get('Title') or '') for s in specs if s.get('Type') == 'PSGroupSpecifier'))
+                for i, spec in enumerate(specs):
+                    if spec.get('Type') == 'PSGroupSpecifier':
+                        self.assertLess(i + 1, len(specs))
+                        self.assertNotEqual(specs[i + 1].get('Type'), 'PSGroupSpecifier')
+
     def test_export_scene_is_a_profile_size(self):
         # build_ipa.py embeds one scene size so the scene patch exists in the exported code; it must be a size the
         # profiles can ask for.

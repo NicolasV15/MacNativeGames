@@ -66,6 +66,14 @@ class IosHdrAndScreenSyncTests(unittest.TestCase):
         self.assertIn('- (void)layoutSubviews', metal_view)
         self.assertIn('- (void)didMoveToWindow', metal_view)
         self.assertNotIn('#if TARGET_OS_VISION', metal_view)
+        # Quick drawer reads hostView's window.screen / front_host_screen_max_hz() before being added to the window
+        self.assertIn('int front_host_screen_max_hz(void)', self.front)
+        qmax = self.main[self.main.index('static int quick_screen_max_hz(UIView *view)'):self.main.index('static int quick_current_fps(void)')]
+        self.assertIn('front_host_screen_max_hz()', qmax)
+        self.assertNotIn('UIScreen.mainScreen', qmax)
+        self.assertIn('initWithFrame:(CGRect)frame hostView:(UIView *)hostView', self.main)
+        self.assertIn('initWithFrame:self.view.bounds hostView:(self.gameView ?: self.view)', self.main)
+        self.assertIn('quick_screen_max_hz(self.window ? self : _hostView)', self.main)
 
 
 class InGameQuickDrawerAndActiveIdTests(unittest.TestCase):
@@ -143,6 +151,11 @@ class SettingsBundleRowsTests(unittest.TestCase):
         self.assertEqual(hdr['Type'], 'PSToggleSwitchSpecifier')
         self.assertIs(hdr['DefaultValue'], False)
         self.assertIs(hdr['TOTKPhone'], True)
+        self.assertEqual(hdr.get('TOTKApp'), 'zelda_hdr')
+        specs = self.root['PreferenceSpecifiers']
+        hdr_idx = next(i for i, s in enumerate(specs) if s.get('Key') == 'TOTK_HDR')
+        self.assertEqual(specs[hdr_idx - 1].get('Type'), 'PSGroupSpecifier')
+        self.assertEqual(specs[hdr_idx - 1].get('TOTKApp'), 'zelda_hdr')
 
         op = self.rows['TOTK_TOUCH_OPACITY']
         self.assertEqual(op['DefaultValue'], '0.32')
@@ -166,14 +179,27 @@ class SettingsBundleRowsTests(unittest.TestCase):
             self.assertIn(tables['en'][title], fr)
             for lang in ('en', 'fr'):
                 self.assertNotRegex(tables[lang][title], settings_strings.CJK)
-        for game, pane in (
-            ('totk', build_ipa.pane_for(plistlib.loads((TOTK / 'ios/Settings.bundle/Root.plist').read_bytes()), 'totk')),
-            ('botw', build_ipa.botw_pane(plistlib.loads((TOTK / 'ios/Settings.bundle/Root.plist').read_bytes()))),
-            ('bananza', build_ipa.bananza_pane(plistlib.loads((TOTK / 'ios/Settings.bundle/Root.plist').read_bytes()))),
+        for game, pane, expect_hdr in (
+            ('totk', build_ipa.pane_for(plistlib.loads((TOTK / 'ios/Settings.bundle/Root.plist').read_bytes()), 'totk'), True),
+            ('botw', build_ipa.botw_pane(plistlib.loads((TOTK / 'ios/Settings.bundle/Root.plist').read_bytes())), True),
+            ('ns2', build_ipa.pane_for(plistlib.loads((TOTK / 'ios/Settings.bundle/Root.plist').read_bytes()), 'ns2'), False),
+            ('bananza', build_ipa.bananza_pane(plistlib.loads((TOTK / 'ios/Settings.bundle/Root.plist').read_bytes())), False),
+            ('acnh', build_ipa.pane_for(plistlib.loads((TOTK / 'ios/Settings.bundle/Root.plist').read_bytes()), 'acnh'), False),
+            ('odyssey', build_ipa.pane_for(plistlib.loads((TOTK / 'ios/Settings.bundle/Root.plist').read_bytes()), 'odyssey'), False),
+            ('pla', build_ipa.pane_for(plistlib.loads((TOTK / 'ios/Settings.bundle/Root.plist').read_bytes()), 'pla'), False),
+            ('mk8dx', build_ipa.pane_for(plistlib.loads((TOTK / 'ios/Settings.bundle/Root.plist').read_bytes()), 'mk8dx'), False),
+            ('rdr', build_ipa.pane_for(plistlib.loads((TOTK / 'ios/Settings.bundle/Root.plist').read_bytes()), 'rdr'), False),
+            ('aocx', build_ipa.pane_for(plistlib.loads((TOTK / 'ios/Settings.bundle/Root.plist').read_bytes()), 'aocx'), False),
         ):
             keys = {s.get('Key') for s in pane['PreferenceSpecifiers'] if s.get('Key')}
-            for req in ('TOTK_HDR', 'TOTK_TOUCH_OPACITY', 'TOTK_TOUCH_SCALE', 'TOTK_TOUCH_LAYOUT'):
+            titles = {s.get('Title') for s in pane['PreferenceSpecifiers'] if s.get('Type') == 'PSGroupSpecifier'}
+            for req in ('TOTK_TOUCH_OPACITY', 'TOTK_TOUCH_SCALE', 'TOTK_TOUCH_LAYOUT'):
                 self.assertIn(req, keys, game)
+            if expect_hdr:
+                self.assertIn('TOTK_HDR', keys, game)
+            else:
+                self.assertNotIn('TOTK_HDR', keys, game)
+                self.assertFalse(any('HDR' in (t or '') for t in titles), f'{game} leaked HDR group')
 
 
 class IphoneOsCompileAndSymbolIsolationTests(unittest.TestCase):
@@ -189,6 +215,7 @@ class IphoneOsCompileAndSymbolIsolationTests(unittest.TestCase):
             str(TOTK / 'runtime/frontend_ios.m'),
             str(TOTK / 'ios/Sources/main.m'),
             str(TOTK / 'ios/Sources/touch_pad.m'),
+            str(TOTK / 'ios/Sources/advanced_view.m'),
         ]
         for label, defs in (
             ('totk', []),
@@ -209,22 +236,31 @@ class IphoneOsCompileAndSymbolIsolationTests(unittest.TestCase):
     @unittest.skipUnless(_has_iphoneos_sdk(), 'requires macOS with iphoneos SDK')
     def test_shell_port_object_compile_and_nm_symbol_isolation(self):
         forbidden = re.compile(
-            r'\b_(nvn_fps_lock|nvn_fps_lock_set|front_display_link_hz|runtime_ios_sync_link_hz|front_hdr_headroom|runtime_capture_press)\b'
+            r'\b_(nvn_fps_lock|nvn_fps_lock_set|front_display_link_hz|front_host_screen_max_hz|runtime_ios_sync_link_hz|front_hdr_headroom|runtime_capture_press|mtl_mfx_interp_set|mtl_present_hz_refresh|OBJC_CLASS_\$_MTLFXFrameInterpolatorDescriptor)\b'
         )
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            for game, define in (('acnh', 'GAME_ACNH'), ('odyssey', 'GAME_ODYSSEY')):
+            for game, define in (
+                ('acnh', 'GAME_ACNH'),
+                ('odyssey', 'GAME_ODYSSEY'),
+                ('pla', 'GAME_PLA'),
+                ('mk8dx', 'GAME_MK8DX'),
+                ('rdr', 'GAME_RDR'),
+                ('aocx', 'GAME_AOCX'),
+            ):
                 with self.subTest(port=game):
-                    inc = [
-                        '-I', str(TOTK / 'ios/Sources'),
-                        '-I', str(ROOT / 'games' / game / 'runtime'),
-                        '-I', str(ROOT / 'games' / game / 'third_party/d2r_gfx/gfx/nvn'),
-                        '-I', str(ROOT / 'games' / game / 'third_party/d2r_gfx/gfx/nvn/include'),
+                    inc = ['-I', str(TOTK / 'ios/Sources')]
+                    for sub in ('runtime', 'third_party/d2r_gfx/gfx/nvn', 'third_party/d2r_gfx/gfx/nvn/include'):
+                        p = ROOT / 'games' / game / sub
+                        if p.is_dir():
+                            inc += ['-I', str(p)]
+                    inc += [
                         '-idirafter', str(TOTK / 'runtime'),
                         '-idirafter', str(TOTK / 'third_party/d2r_gfx/gfx/nvn'),
+                        '-idirafter', str(TOTK / 'third_party/d2r_gfx/gfx/nvn/include'),
                     ]
                     objs = []
-                    for src_name in ('main.m', 'touch_pad.m'):
+                    for src_name in ('main.m', 'touch_pad.m', 'advanced_view.m'):
                         obj = tmp / f'{game}_{src_name}.o'
                         cmd = [
                             'xcrun', '--sdk', 'iphoneos', 'clang',
