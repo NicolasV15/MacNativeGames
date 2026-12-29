@@ -6,21 +6,21 @@
 static _Atomic uint32_t *g_uw_word;          /* the ratio the writer reads, on the data page; 0.0 = the game's own */
 static void botw_aspect_writer(Module *m);   /* rewrites the camera update and sets g_uw_word */
 static uint8_t *g_uw_main;
-static _Atomic uint32_t g_uw_wide_bits;      /* wide ratio bits, atomic across UI/present threads */
+static _Atomic float g_uw_wide;              /* wide ratio, atomic across UI/present threads */
 static float g_uw_start;   /* TOTK_ASPECT's ratio, 0 without it */
 static _Atomic(uint32_t) g_uw_on;
 static int g_uw_written;   /* the field holds the wide ratio this code wrote (present thread only) */
 static _Atomic uint32_t g_uw_effective_bits; /* active ratio bits once camera keeps it, 0 otherwise (single-load read by DisplayLink) */
 static uint32_t botw_f2u(float v) { uint32_t b; memcpy(&b, &v, 4); return b; }
 static float botw_u2f(uint32_t b) { float v; memcpy(&v, &b, 4); return v; }
-static float botw_uw_wide_get(void) { return botw_u2f(atomic_load_explicit(&g_uw_wide_bits, memory_order_acquire)); }
-static void botw_uw_wide_set(float v) { atomic_store_explicit(&g_uw_wide_bits, botw_f2u(v), memory_order_release); }
+static float botw_uw_wide_get(void) { return atomic_load_explicit(&g_uw_wide, memory_order_acquire); }
+static void botw_uw_wide_set(float v) { atomic_store_explicit(&g_uw_wide, v, memory_order_release); }
 static float aspect_requested(void) {   /* TOTK's parser (aspect_math.h); "display" is not taken here */
     double a = aspect_parse(getenv("TOTK_ASPECT"));
     if (a < 0) runtime_fail("TOTK_ASPECT must be <w>:<h>, <w>x<h> or a ratio between 0.5 and 8");
     return (float)a;
 }
-static void botw_aspect_word(int on) { uint32_t b = on ? atomic_load_explicit(&g_uw_wide_bits, memory_order_acquire) : 0u; if (g_uw_word) atomic_store(g_uw_word, b); }
+static void botw_aspect_word(int on) { uint32_t b = on ? botw_f2u(botw_uw_wide_get()) : 0u; if (g_uw_word) atomic_store(g_uw_word, b); }
 static _Atomic uint32_t g_uw_view_bits;  /* runtime_aspect_view (main thread) -> botw_aspect_sync_view (install/present thread) */
 static uint32_t g_uw_applied_view_bits;  /* last view ratio bits consumed by install/present thread (single-owner) */
 static void botw_aspect_phone(float a);
