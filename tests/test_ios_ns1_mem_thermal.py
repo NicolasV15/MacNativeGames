@@ -235,6 +235,12 @@ int main(void) {{
     assert(apply_thermal_ceiling(24, 120, 30) == 24);
     assert(apply_thermal_ceiling(30, 120, 0) == 30);
 
+    /* 8b. Display tick conversion under thermal-only hold: never speeds up a slower non-held interval */
+    assert(thermal_effective_ticks(2, 40, 60, 30, 0) == 3);   /* 60Hz screen, 40Hz clock, interval=2 (20fps) -> 3 ticks, not 2 (30fps) */
+    assert(thermal_effective_ticks(2, 60, 120, 40, 0) == 4);  /* 120Hz screen, 60Hz clock, interval=2 (30fps) -> 4 ticks, not 3 (40fps) */
+    assert(thermal_effective_ticks(1, 120, 120, 40, 0) == 3); /* 120Hz screen, 120Hz clock, interval=1 -> 3 ticks (40fps) */
+    assert(thermal_effective_ticks(2, 40, 60, 30, 30) == 2);  /* explicit base_hold keeps standard 2 ticks */
+
     /* 9. State names */
     assert(strcmp(thermal_state_name(0), "nominal") == 0);
     assert(strcmp(thermal_state_name(1), "fair") == 0);

@@ -3597,6 +3597,21 @@ static int apply_thermal_ceiling(int base_fps, int clock_hz, int therm_fps) {
     if (clock_hz > 0 && therm_fps >= clock_hz) return 0;
     return therm_fps;
 }
+/* Display ticks for a held rate, ensuring a thermal-only hold never shortens a longer non-held period
+   (e.g. 60 Hz display, 40 Hz clock, interval=2 -> 50 ms = 20 fps must stay 3 display ticks, not 2 = 30 fps). */
+static unsigned thermal_effective_ticks(unsigned unheld, int clock_hz, int paced_hz, int hold, int base_hold) {
+    int hz = paced_hz > 0 ? paced_hz : 60;
+    unsigned t = (unsigned)(hz >= hold * 3 / 2 ? (hz + hold / 2) / hold : 1);
+    if (!base_hold && clock_hz > 0) {
+        uint64_t hp = 1000000000ull / (uint64_t)hold;
+        uint64_t bp = (uint64_t)unheld * 1000000000ull / (uint64_t)clock_hz;
+        if (bp > hp) {
+            uint64_t scaled = ((uint64_t)unheld * (uint64_t)hz + (uint64_t)clock_hz - 1ull) / (uint64_t)clock_hz;
+            if (scaled > t) t = (unsigned)scaled;
+        }
+    }
+    return t;
+}
 static thermal_guard_state g_thermal_guard = {-1, 0, 0, 0};
 static pthread_mutex_t g_thermal_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t g_thermal_last_sample_ns = 0;
@@ -4155,12 +4170,7 @@ static unsigned present_ticks(const win_t *o) {   /* display ticks per game fram
     int base_hold = game_base_hold_fps();
     int hold = game_hold_fps();
     unsigned unheld = g_display_mode || (g_uncapped && !base_hold && (mfx_enabled() == MFX_OFF || mfx_enabled() == MFX_MAX) && !dm_detclock_enabled() && uncapped_interval_on()) || o->interval <= 0 ? 1u : (unsigned)o->interval;
-    if (hold) {
-        int hz = g_paced_hz > 0 ? g_paced_hz : 60;
-        unsigned t = (unsigned)(hz >= hold * 3 / 2 ? (hz + hold / 2) / hold : 1);
-        if (!base_hold && unheld > t) return unheld;   /* thermal ceiling never shortens an already longer game interval */
-        return t;
-    }
+    if (hold) return thermal_effective_ticks(unheld, g_hz, g_paced_hz, hold, base_hold);
     return unheld;
 }
 static uint64_t present_period(const win_t *o) {
