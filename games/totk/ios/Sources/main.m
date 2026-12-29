@@ -87,6 +87,38 @@ static NSString *game_data_ready(NSString *docs, NSString *res) {
             : [NSString stringWithFormat:(zh ? @"没有游戏数据。请在 Mac 上用 ios/tools/install_device.py --game-data 把它复制到“文件 › 我的 iPhone › %@ › GameData”，复制完会自动开始。"
                                              : @"No game data. On the Mac, copy it to Files › On My iPhone › %@ › GameData with ios/tools/install_device.py --game-data; the game starts when it is there."), app];
     }
+    /* Add-on content packs (Breath of the Wild DLC and NS2 upgrade pack): with --ios-game-data documents the app keeps
+       each pack's runtime-index.bin in GameData/aoc/<index>/ while its image parts live in Documents/GameData/aoc/<index>/. */
+    NSString *aocRes = [res stringByAppendingPathComponent:@"aoc"];
+    NSString *aocData = [gameData stringByAppendingPathComponent:@"aoc"];
+    BOOL needExternalAoc = NO;
+    for (NSString *pack in [[fm contentsOfDirectoryAtPath:aocRes error:nil] sortedArrayUsingSelector:@selector(compare:)] ?: @[]) {
+        NSString *resPack = [aocRes stringByAppendingPathComponent:pack];
+        if (![fm fileExistsAtPath:[resPack stringByAppendingPathComponent:@"runtime-index.bin"]]) continue;
+        if ([fm fileExistsAtPath:[resPack stringByAppendingPathComponent:@"romfs.bin"]]) continue;
+        needExternalAoc = YES;
+        NSString *docPack = [aocData stringByAppendingPathComponent:pack];
+        BOOL packImg = [fm fileExistsAtPath:[docPack stringByAppendingPathComponent:@"romfs.bin"]] ||
+                       [fm fileExistsAtPath:[docPack stringByAppendingPathComponent:@"romfs.bin.000"]];
+        NSString *packMark = [[NSString stringWithContentsOfFile:[docPack stringByAppendingPathComponent:@"romfs.sha256"] encoding:NSUTF8StringEncoding error:nil]
+                              stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        BOOL packCopying = packMark && packMark.length != 64;
+        if (!packImg || packCopying) {
+            g_wait_for_data = YES;
+            NSArray<NSString *> *words = [packMark componentsSeparatedByString:@" "];
+            g_copy_total = words.count >= 3 ? strtoull(words[2].UTF8String, NULL, 10) : 0;
+            g_copy_done = folder_bytes(docPack, @[@"romfs.bin."], nil);
+            return packCopying || packImg
+                ? [NSString stringWithFormat:(zh ? @"追加内容 %@ 正在复制到“文件 › 我的 iPhone › %@ › GameData”，复制完会自动开始。"
+                                                 : @"Add-on content %@ is being copied to Files › On My iPhone › %@ › GameData. The game starts when it is done."), pack, app]
+                : [NSString stringWithFormat:(zh ? @"缺少追加内容 %@。请在 Mac 上用 ios/tools/install_device.py --aoc-data 把它复制到“文件 › 我的 iPhone › %@ › GameData”，复制完会自动开始。"
+                                                 : @"Missing add-on content %@. On the Mac, copy it with ios/tools/install_device.py --aoc-data; the game starts when it is there."), pack, app];
+        }
+    }
+    if (needExternalAoc) {
+        [[NSURL fileURLWithPath:aocData isDirectory:YES] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+        setenv("TOTK_AOC_DATA", aocData.fileSystemRepresentation, 1);
+    }
     /* The startup shaders likewise (build_app.py --ios-game-data documents): install_device.py puts the seed into its own
        folder in Documents/GameData once per content and writes shader-seed.txt last ("<folder>\n<fingerprint>"; while
        copying "stale <bytes>"), so the app carries none and a new build installs in seconds. Read in place like the app's
@@ -617,7 +649,7 @@ static void apply_display_settings(void) {
     if (prenv.drawable) setenv("TOTK_IOS_DRAWABLE_H", prenv.drawable, 0);
     if (prenv.scene)   // docked Tears of the Kingdom: the Switch's 1600x900 or HD 1920x1080 (the pane's TOTK_DOCKED_SCENE row)
         setenv("TOTK_RENDER_RES", totk_docked_scene([d stringForKey:@"TOTK_DOCKED_SCENE"].UTF8String), 0);
-#ifdef GAME_TOTK2
+#if defined(GAME_TOTK2) || defined(GAME_BOTW2)
     if (!outputResolutionFromEnvironment)
         setenv("TOTK_OUTPUT_RES", [d boolForKey:@"TOTK_DOCKED"] ? "1920x1080" : "1280x720", 0);
 #endif
