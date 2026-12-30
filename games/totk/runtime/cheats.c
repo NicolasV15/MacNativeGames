@@ -31,6 +31,7 @@
 #include "cheats_mng.h"
 #include "game_version.h"
 #include <copyfile.h>
+#include <dirent.h>
 #include <errno.h>
 #include <mach/mach.h>
 #if !TARGET_OS_IPHONE
@@ -462,6 +463,30 @@ static void save_choices(void) {
     for (int k = 0; k < ncheat; k++) if (atomic_load(&state[k]) & CHEAT_ON) fprintf(f, "%s\n", cheats[k].name);
     if (fclose(f) == 0) rename(tmp, path); else unlink(tmp);
 }
+/* Weak fallbacks for standalone cheat probes that do not link fs_host.c; real builds override strongly. */
+int runtime_fs_save_dirty(void);
+__attribute__((weak)) int runtime_fs_save_dirty(void) { return 0; }
+uint64_t runtime_fs_save_generation(void);
+__attribute__((weak)) uint64_t runtime_fs_save_generation(void) { return 0; }
+
+static int remove_tree(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return errno == ENOENT ? 0 : -1;
+    if (!S_ISDIR(st.st_mode)) return unlink(path) == 0 || errno == ENOENT ? 0 : -1;
+    DIR *d = opendir(path);
+    if (!d) return errno == ENOENT ? 0 : -1;
+    struct dirent *e;
+    int rc = 0;
+    char child[2048];
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (snprintf(child, sizeof child, "%s/%s", path, e->d_name) >= (int)sizeof child) { rc = -1; continue; }
+        rc |= remove_tree(child);
+    }
+    closedir(d);
+    return rc | (rmdir(path) == 0 || errno == ENOENT ? 0 : -1);
+}
+
 /* Before the first cheat: profile -> profile-before-cheats on Mac, save -> save-before-cheats on iOS (once). */
 static int backup_profile(int k) {
     const char *p = getenv("TOTK_PROFILE_DIR");
@@ -474,10 +499,32 @@ static int backup_profile(int k) {
     if (stat(src, &st) != 0) return 1;
     if (snprintf(backup, sizeof backup, "%s-before-cheats", src) >= (int)sizeof backup) return 0;
     if (stat(backup, &st) == 0) return 1;
-    if (runtime_fs_save_busy()) { if (k >= 0) snprintf(problem[k], PROBLEM, "游戏正在存档，稍等再开"); return 0; }
+    if (runtime_fs_save_busy() || runtime_fs_save_dirty()) {
+        if (k >= 0) snprintf(problem[k], PROBLEM, "游戏正在存档（或存档尚未提交），稍等再开");
+        return 0;
+    }
+    uint64_t gen_before = runtime_fs_save_generation();
+    if (runtime_fs_save_busy() || runtime_fs_save_dirty() || runtime_fs_save_generation() != gen_before) {
+        if (k >= 0) snprintf(problem[k], PROBLEM, "游戏正在存档（或存档尚未提交），稍等再开");
+        return 0;
+    }
     if (snprintf(tmp, sizeof tmp, "%s.copy-%d", backup, getpid()) >= (int)sizeof tmp) return 0;
-    if (copyfile(src, tmp, NULL, COPYFILE_ALL | COPYFILE_RECURSIVE) != 0 || rename(tmp, backup) != 0) {
-        if (k >= 0) snprintf(problem[k], PROBLEM, "没能先备份存档（%s），没有打开", strerror(errno));
+    remove_tree(tmp);
+    if (copyfile(src, tmp, NULL, COPYFILE_ALL | COPYFILE_RECURSIVE) != 0) {
+        int err = errno;
+        remove_tree(tmp);
+        if (k >= 0) snprintf(problem[k], PROBLEM, "没能先备份存档（%s），没有打开", strerror(err));
+        return 0;
+    }
+    if (runtime_fs_save_busy() || runtime_fs_save_dirty() || runtime_fs_save_generation() != gen_before) {
+        remove_tree(tmp);
+        if (k >= 0) snprintf(problem[k], PROBLEM, "备份期间游戏写入了存档，已取消备份，稍等再开");
+        return 0;
+    }
+    if (rename(tmp, backup) != 0) {
+        int err = errno;
+        remove_tree(tmp);
+        if (k >= 0) snprintf(problem[k], PROBLEM, "没能先备份存档（%s），没有打开", strerror(err));
         return 0;
     }
     if (k >= 0) problem[k][0] = 0;

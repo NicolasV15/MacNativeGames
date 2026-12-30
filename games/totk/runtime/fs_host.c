@@ -76,6 +76,11 @@ int runtime_fs_save_busy(void) {
     return atomic_load_explicit(&save_dirty, memory_order_seq_cst) &&
            runtime_now_ns() - atomic_load_explicit(&save_changed_ns, memory_order_seq_cst) < 3000000000ull;
 }
+int runtime_fs_save_dirty(void);
+int runtime_fs_save_dirty(void) {
+    return atomic_load_explicit(&save_writers, memory_order_seq_cst) > 0 ||
+           atomic_load_explicit(&save_dirty, memory_order_seq_cst) != 0;
+}
 uint64_t runtime_fs_save_generation(void);
 uint64_t runtime_fs_save_generation(void) {
     return atomic_load_explicit(&save_seq, memory_order_seq_cst);
@@ -447,12 +452,12 @@ void runtime_save_probe(void) {
     CHECK(commit("save") == 0 && !runtime_fs_save_busy(), "committed");
     CHECK(open_file(&h, "save:/a.sav", OPEN_READ) == 0 && !runtime_fs_save_busy(), "reading is not saving");
     close_file(h);
-    CHECK(create_file("save:/b.sav", 4) == 0 && runtime_fs_save_busy(), "second change");
+    CHECK(create_file("save:/b.sav", 4) == 0 && runtime_fs_save_busy() && runtime_fs_save_dirty(), "second change");
     atomic_store(&save_changed_ns, runtime_now_ns() - 4000000000ull);
-    CHECK(!runtime_fs_save_busy(), "uncommitted changes older than 3 s are not a save in progress");
-    CHECK(create_file("temp:/t.bin", 4) == 0 && !runtime_fs_save_busy(), "temporary storage does not count");
-    CHECK(rename_file("save:/b.sav", "save:/c.sav") == 0 && runtime_fs_save_busy(), "renaming save data");
-    CHECK(commit("save") == 0 && !runtime_fs_save_busy() && delete_file("save:/c.sav") == 0 && runtime_fs_save_busy() && commit("save") == 0, "delete and commit");
+    CHECK(!runtime_fs_save_busy() && runtime_fs_save_dirty(), "uncommitted changes older than 3 s are not a save in progress but stay dirty");
+    CHECK(create_file("temp:/t.bin", 4) == 0 && !runtime_fs_save_busy() && runtime_fs_save_dirty(), "temporary storage does not count");
+    CHECK(rename_file("save:/b.sav", "save:/c.sav") == 0 && runtime_fs_save_busy() && runtime_fs_save_dirty(), "renaming save data");
+    CHECK(commit("save") == 0 && !runtime_fs_save_busy() && !runtime_fs_save_dirty() && delete_file("save:/c.sav") == 0 && runtime_fs_save_busy() && runtime_fs_save_dirty() && commit("save") == 0 && !runtime_fs_save_dirty(), "delete and commit");
 #undef CHECK
     remove_tree(dir);
     printf("{\"status\":\"pass\",\"probe\":\"probe-save\",\"checks\":%u,\"scope\":\"save-in-progress state (runtime_fs_save_busy) through open / write / close / create / rename / delete / commit on a save mount; reads and temporary storage do not count; stale uncommitted changes do not hold a close\"}\n", checks);

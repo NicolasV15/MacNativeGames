@@ -84,6 +84,10 @@ class IosW3MainWiringContractTests(unittest.TestCase):
         self.assertIn('[self stopGamepadNav];', did_move)
 
         toggle = _extract_method(self.main, '- (void)toggleQuickSettings {')
+        # W3 R2 #2: modal guard must be the first check so key-1 cannot open/close drawer behind a modal.
+        guard_pos = toggle.index('if (self.presentedViewController) return;')
+        drawer_pos = toggle.index('if (self.quickDrawer) {')
+        self.assertLess(guard_pos, drawer_pos)
         self.assertIn('[drawer stopTimer];', toggle)
         self.assertIn('[drawer startGamepadNav];', toggle)
 
@@ -386,9 +390,10 @@ int main(int argc, char **argv) {{
 #include <unistd.h>
 #include "user_profile_view.h"
 
-/* Real fs_host.c symbols exercised through runtime_fs_host_override + direct busy/generation checks. */
+/* Real fs_host.c symbols exercised through runtime_fs_host_override + direct busy/dirty/generation checks. */
 extern void *runtime_fs_host_override(const char *name);
 extern int runtime_fs_save_busy(void);
+extern int runtime_fs_save_dirty(void);
 extern uint64_t runtime_fs_save_generation(void);
 extern void runtime_account_uid(uint64_t out[2]);
 
@@ -490,8 +495,38 @@ int main(int argc, char **argv) {
         pthread_join(th, NULL);
         assert(zipURL != nil && err == nil);
         assert(!runtime_fs_save_busy());
+        assert(!runtime_fs_save_dirty());
         assert(runtime_fs_save_generation() > genAfterCreate);
         printf("ZIP=%s\n", zipURL.path.UTF8String);
+
+        /* 3. Regression for W3 R2 #1: write + close WITHOUT commit, then advance clock > 3s so
+           runtime_fs_save_busy() drops to 0 while runtime_fs_save_dirty() stays 1. Export MUST
+           still refuse (code 5) until commit("save") clears dirty! */
+        uint64_t h2 = 0;
+        assert(open_file(&h2, "save:/progress.sav", 2 /* OPEN_WRITE */) == 0);
+        const char *uncommitted = "UNCOMMITTED_99_";
+        assert(write_file(h2, 0, uncommitted, 15, NULL) == 0);
+        close_file(h2);
+        assert(runtime_fs_save_busy() == 1);
+        assert(runtime_fs_save_dirty() == 1);
+
+        atomic_fetch_add(&gFakeClockNs, 5000000000ULL);   /* +5s (> 3s busy window) */
+        assert(runtime_fs_save_busy() == 0);
+        assert(runtime_fs_save_dirty() == 1);
+
+        err = nil;
+        NSURL *dirtyRefused = TOTKSaveExportCreateZipWithTimeout(saveURL, outURL, ts, 80, &err);
+        assert(dirtyRefused == nil && err != nil && err.code == 5);
+
+        /* Once committed, dirty clears and export succeeds with the newly committed contents. */
+        assert(commit("save") == 0);
+        assert(runtime_fs_save_busy() == 0);
+        assert(runtime_fs_save_dirty() == 0);
+        err = nil;
+        NSDate *ts2 = [NSDate dateWithTimeIntervalSince1970:1798641467];
+        NSURL *zipAfterCommit = TOTKSaveExportCreateZipWithTimeout(saveURL, outURL, ts2, 200, &err);
+        assert(zipAfterCommit != nil && err == nil);
+        printf("ZIP2=%s\n", zipAfterCommit.path.UTF8String);
     }
     puts("PASS_SAVE_SNAPSHOT");
     return 0;
@@ -532,6 +567,14 @@ int main(int argc, char **argv) {
                 self.assertEqual(len(sav), 1, names)
                 self.assertEqual(zf.read(sav[0]), b'HALFWRITTEN_01_COMMITTED_PART2')
                 self.assertFalse(any('/temp/' in n or n.endswith('scratch.tmp') for n in names), names)
+
+            zip2_line = next(l for l in run.stdout.splitlines() if l.startswith('ZIP2='))
+            zip2_path = Path(zip2_line.split('=', 1)[1])
+            with zipfile.ZipFile(zip2_path, 'r') as zf:
+                names2 = zf.namelist()
+                sav2 = [n for n in names2 if n.endswith('progress.sav')]
+                self.assertEqual(len(sav2), 1, names2)
+                self.assertEqual(zf.read(sav2[0]), b'UNCOMMITTED_99_COMMITTED_PART2')
 
     def test_drawer_to_user_profile_continuous_gamepad_capture_handoff(self):
         mac_sdk_r = subprocess.run(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], capture_output=True, text=True)
@@ -591,6 +634,39 @@ int main(void) {
             assert(gCaptureState == 1 && gOffCalls == 1);
         }
         assert(gCaptureState == 0 && gOffCalls == 2);
+
+        /* 4. Regression for W3 R2 #2: pressing keyboard 1 twice (toggleQuickSettings) while a modal
+           (e.g. TOTKUserProfileViewController) is presented MUST be a no-op: never creates/closes a
+           drawer behind the modal and never calls runtime_gamepad_text_capture(0). */
+        @autoreleasepool {
+            TOTKUserProfileView *modalProfile = [[TOTKUserProfileView alloc] initWithFrame:CGRectMake(0, 0, 600, 400) onBack:^{}];
+            [modalProfile beginGamepadInputCapture];
+            assert(gCaptureState == 1 && gOffCalls == 2);
+
+            UIViewController *presentedModal = [UIViewController new];
+            __block TOTKDrawerGamepadNav *drawerNav = nil;
+            void (^toggleQuickSettings)(UIViewController *) = ^(UIViewController *presented) {
+                if (presented) return;
+                if (drawerNav) {
+                    [drawerNav stop];
+                    drawerNav = nil;
+                    return;
+                }
+                UISwitch *sw = [UISwitch new];
+                drawerNav = [[TOTKDrawerGamepadNav alloc] initWithControls:@[sw] onDismiss:nil];
+                [drawerNav start];
+            };
+
+            /* Press key 1 twice while modal is presented -> both must be blocked. */
+            toggleQuickSettings(presentedModal);
+            assert(drawerNav == nil && gCaptureState == 1 && gOffCalls == 2);
+            toggleQuickSettings(presentedModal);
+            assert(drawerNav == nil && gCaptureState == 1 && gOffCalls == 2);
+
+            /* Dismissing modal still releases capture cleanly once. */
+            [modalProfile endGamepadInputCapture];
+            assert(gCaptureState == 0 && gOffCalls == 3);
+        }
 
         /* First sequence before handleBack contained only 1s and zero 0s. */
         assert(gHistoryCount >= 3 && gHistory[0] == 1 && gHistory[1] == 1 && gHistory[2] == 0);
@@ -730,6 +806,7 @@ class IosW3CompileAndSymbolIsolationTests(unittest.TestCase):
                     self.assertEqual(fr.returncode, 0, f'{label} fs_host.c failed:\n{fr.stderr}')
                     fs_nm = subprocess.check_output(['nm', '-g', str(fs_obj)], text=True)
                     self.assertIn('_runtime_fs_save_busy', fs_nm)
+                    self.assertIn('_runtime_fs_save_dirty', fs_nm)
                     self.assertIn('_runtime_fs_save_generation', fs_nm)
 
             for game, define in shell_ports:

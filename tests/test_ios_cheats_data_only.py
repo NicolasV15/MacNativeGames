@@ -632,6 +632,215 @@ int main(int argc, char **argv) {
                     self.assertIn(f'"mode":"{mode}"', run.stdout)
                     self.assertIn('"failures":0}', run.stdout)
 
+    BACKUP_RACE_HARNESS = r'''
+#include <TargetConditionals.h>
+#undef TARGET_OS_IPHONE
+#define TARGET_OS_IPHONE 1
+#include <copyfile.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+extern int g_save_busy;
+extern int g_save_dirty;
+extern uint64_t g_save_gen;
+
+static int g_copyfile_action;   /* 0: normal, 1: bump gen mid-copy, 2: set dirty mid-copy */
+static int g_fail_rename;
+
+static int hooked_copyfile(const char *from, const char *to, copyfile_state_t state, copyfile_flags_t flags) {
+    int rc = copyfile(from, to, state, flags);
+    if (rc == 0) {
+        if (g_copyfile_action == 1) g_save_gen++;
+        else if (g_copyfile_action == 2) g_save_dirty = 1;
+    }
+    return rc;
+}
+
+static int hooked_rename(const char *from, const char *to) {
+    if (g_fail_rename) {
+        errno = EIO;
+        return -1;
+    }
+    return rename(from, to);
+}
+
+#define copyfile hooked_copyfile
+#define rename hooked_rename
+#include "cheats.c"
+#undef copyfile
+#undef rename
+
+#include <sys/mman.h>
+
+static uint32_t g_heap[16];
+static Module g_main_mod;
+
+const Module *runtime_main_module(void) { return &g_main_mod; }
+void runtime_guest_regions(uint64_t base[3], uint64_t size[3]) {
+    for (int i = 0; i < 3; i++) base[i] = size[i] = 0;
+    base[0] = (uintptr_t)g_heap; size[0] = sizeof g_heap;
+}
+uint64_t mtl_world_frame(void) { return 100; }
+uint64_t dm_nvn_frame_count(void) { return 100; }
+uint64_t runtime_input_buttons(void) { return 0; }
+
+static int checks, failures;
+#define CHECK(cond, ...) do { checks++; if (!(cond)) { failures++; fprintf(stderr, "FAIL: " __VA_ARGS__); fputc('\n', stderr); } } while (0)
+
+static void write_file(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    if (!f || fwrite(text, 1, strlen(text), f) != strlen(text) || fclose(f)) exit(2);
+}
+
+static int path_exists(const char *path) {
+    struct stat st;
+    return lstat(path, &st) == 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    const char *work = argv[1];
+    if (chdir(work) != 0) return 3;
+
+    char docs[1024], save_dir[1100], save_sub[1120], save_file[1150];
+    char backup_dir[1120], backup_file[1160], tmp_dir[1140];
+    snprintf(docs, sizeof docs, "%s/Documents", work);
+    snprintf(save_dir, sizeof save_dir, "%s/save", docs);
+    snprintf(save_sub, sizeof save_sub, "%s/slot0", save_dir);
+    snprintf(save_file, sizeof save_file, "%s/progress.sav", save_sub);
+    snprintf(backup_dir, sizeof backup_dir, "%s/save-before-cheats", docs);
+    snprintf(backup_file, sizeof backup_file, "%s/slot0/progress.sav", backup_dir);
+    snprintf(tmp_dir, sizeof tmp_dir, "%s.copy-%d", backup_dir, getpid());
+
+    mkdir(docs, 0755);
+    mkdir(save_dir, 0755);
+    mkdir(save_sub, 0755);
+    write_file(save_file, "CLEAN-SAVE-V1");
+    setenv("TOTK_PROFILE_DIR", save_dir, 1);
+
+    enum { DATA_OFF = 0x03000000, IMAGE = 0x04000000, MAP_SIZE = 0x04004000 };
+    uint8_t *mem = mmap(NULL, MAP_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    CHECK(mem != MAP_FAILED, "mmap failed");
+    g_main_mod = (Module){
+        .name = "main", .digest = "0000000000000000000000000000000000000000000000000000000000000000",
+        .file_size = MAP_SIZE, .size = MAP_SIZE,
+        .text_end = 0x02C00000, .ro_off = 0x02C00000, .data_off = DATA_OFF,
+        .patch_off = IMAGE, .key_off = IMAGE, .base = mem,
+    };
+
+    CHECK(read_build_id() == 1, "read_build_id");
+    CHECK(find_data_dir() == 1, "find_data_dir");
+    main_base = g_main_mod.base; main_size = g_main_mod.key_off; ro_size = g_main_mod.data_off & ~3ull;
+    started = 1;
+
+    char cdir[1100], ctxt[1100];
+    CHECK(runtime_cheats_dir(cdir, sizeof cdir) == 1, "cheats_dir");
+    CHECK(runtime_cheats_path(ctxt, sizeof ctxt, ".txt") == 1, "cheats_path");
+    mkdir(cdir, 0755);
+    write_file(ctxt, "[Data Cheat]\n04000000 03009100 11223344\n\n");
+    CHECK(load_file() == 1, "load_file");
+    int idx = -1;
+    for (int i = 0; i < runtime_cheats_count(); i++)
+        if (!strcmp(runtime_cheats_name(i), "Data Cheat")) idx = i;
+    CHECK(idx >= 0, "found Data Cheat");
+
+    char why[PROBLEM] = "";
+
+    /* 1. Uncommitted dirty save (even when save_busy == 0, e.g. >3s elapsed) MUST reject backup. */
+    g_save_busy = 0; g_save_dirty = 1; g_save_gen = 10;
+    g_copyfile_action = 0; g_fail_rename = 0;
+    CHECK(!(runtime_cheats_set(idx, 1) & CHEAT_ON), "dirty save must block cheat enable");
+    CHECK(!path_exists(backup_dir), "dirty save must not create backup");
+    CHECK(!path_exists(tmp_dir), "dirty save must not leave tmp");
+    runtime_cheats_problem(idx, why, sizeof why);
+    CHECK(why[0] != 0, "dirty save must set problem[k]");
+
+    /* 2. Concurrent write + commit during copyfile (gen mismatch, busy==0 && dirty==0 after):
+       MUST reject, recursively delete tmp (containing nested slot0/progress.sav), never publish backup. */
+    g_save_busy = 0; g_save_dirty = 0; g_save_gen = 10;
+    g_copyfile_action = 1; g_fail_rename = 0;
+    why[0] = 0;
+    CHECK(!(runtime_cheats_set(idx, 1) & CHEAT_ON), "gen mismatch must block cheat enable");
+    CHECK(!path_exists(backup_dir), "gen mismatch must not publish backup");
+    CHECK(!path_exists(tmp_dir), "gen mismatch must recursively delete tmp");
+    runtime_cheats_problem(idx, why, sizeof why);
+    CHECK(why[0] != 0, "gen mismatch must set problem[k]");
+
+    /* 3. Save becomes dirty during copyfile (even if gen stayed equal):
+       MUST reject, recursively delete tmp, never publish backup. */
+    g_save_busy = 0; g_save_dirty = 0; g_save_gen = 20;
+    g_copyfile_action = 2; g_fail_rename = 0;
+    why[0] = 0;
+    CHECK(!(runtime_cheats_set(idx, 1) & CHEAT_ON), "mid-copy dirty must block cheat enable");
+    CHECK(!path_exists(backup_dir), "mid-copy dirty must not publish backup");
+    CHECK(!path_exists(tmp_dir), "mid-copy dirty must recursively delete tmp");
+    runtime_cheats_problem(idx, why, sizeof why);
+    CHECK(why[0] != 0, "mid-copy dirty must set problem[k]");
+
+    /* 4. rename(tmp, backup) failure: MUST recursively delete tmp and set problem[k]. */
+    g_save_busy = 0; g_save_dirty = 0; g_save_gen = 30;
+    g_copyfile_action = 0; g_fail_rename = 1;
+    why[0] = 0;
+    CHECK(!(runtime_cheats_set(idx, 1) & CHEAT_ON), "rename failure must block cheat enable");
+    CHECK(!path_exists(backup_dir), "rename failure must not publish backup");
+    CHECK(!path_exists(tmp_dir), "rename failure must recursively delete tmp");
+    runtime_cheats_problem(idx, why, sizeof why);
+    CHECK(why[0] != 0, "rename failure must set problem[k]");
+
+    /* 5. Clean quiescent backup succeeds, publishes backup, leaves no tmp, clears problem[k]. */
+    g_save_busy = 0; g_save_dirty = 0; g_save_gen = 30;
+    g_copyfile_action = 0; g_fail_rename = 0;
+    CHECK((runtime_cheats_set(idx, 1) & CHEAT_ON) != 0, "clean backup must enable cheat");
+    CHECK(path_exists(backup_file), "clean backup must publish slot0/progress.sav");
+    CHECK(!path_exists(tmp_dir), "clean backup must not leave tmp");
+    runtime_cheats_problem(idx, why, sizeof why);
+    CHECK(why[0] == 0, "clean backup must clear problem[k], got '%s'", why);
+
+    munmap(mem, MAP_SIZE);
+    printf("{\"probe\":\"backup-race-cleanup\",\"checks\":%d,\"failures\":%d}\n", checks, failures);
+    return failures ? 1 : 0;
+}
+'''
+
+    BACKUP_RACE_STUBS = r'''
+#include <stdint.h>
+int g_save_busy = 0;
+int g_save_dirty = 0;
+uint64_t g_save_gen = 0;
+int runtime_fs_save_busy(void) { return g_save_busy; }
+int runtime_fs_save_dirty(void) { return g_save_dirty; }
+uint64_t runtime_fs_save_generation(void) { return g_save_gen; }
+'''
+
+    def test_backup_profile_dirty_and_generation_mismatch_cleanup(self):
+        """Regression for W3 R2 #3: backup_profile() must reject uncommitted dirty saves,
+        detect mid-copy generation/dirty races and rename failures, recursively remove tmp,
+        never publish a torn backup, and populate problem[k]."""
+        with tempfile.TemporaryDirectory(prefix='ios-cheats-backup-race-') as tmp:
+            tmp_dir = Path(tmp)
+            harness = tmp_dir / 'backup_race_probe.c'
+            stubs = tmp_dir / 'backup_race_stubs.c'
+            harness.write_text(self.BACKUP_RACE_HARNESS)
+            stubs.write_text(self.BACKUP_RACE_STUBS)
+            exe = tmp_dir / 'probe_backup_race'
+            build = subprocess.run(
+                ['xcrun', 'clang', '-std=c11', '-O1', '-Wall', '-Wextra', '-Werror',
+                 '-Wno-unused-function', '-DGAME_TOTK_RT=1', '-DTOTK_GAME_V143=1',
+                 '-I', str(RUNTIME), str(harness), str(stubs), str(CHEAT_VM_C), '-o', str(exe)],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(build.returncode, 0, f'build failed:\n{build.stdout}{build.stderr}')
+            work = tmp_dir / 'work'
+            work.mkdir()
+            run = subprocess.run([str(exe), str(work)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, f'run failed:\n{run.stdout}{run.stderr}')
+            self.assertIn('"probe":"backup-race-cleanup"', run.stdout)
+            self.assertIn('"failures":0}', run.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()

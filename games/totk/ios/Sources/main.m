@@ -1115,6 +1115,7 @@ static void apply_display_settings(void);   // below, next to the pane helpers i
     TOTKTouchPad *pad=[[TOTKTouchPad alloc] initWithFrame:self.view.bounds];pad.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;[self.view addSubview:pad];
 }
 - (void)toggleQuickSettings {
+    if (self.presentedViewController) return;
     if (self.quickDrawer) {
         TOTKQuickDrawerView *drawer = self.quickDrawer;
         self.quickDrawer = nil;

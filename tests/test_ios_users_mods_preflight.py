@@ -668,6 +668,9 @@ void hle_bind_system_event(void *e, int v) { (void)e; (void)v; }
         src = (SOURCES / 'user_profile_view.m').read_text(encoding='utf-8')
         for token in (
             '#if !SHELL_PORT',
+            'runtime_fs_save_busy',
+            'runtime_fs_save_dirty',
+            'runtime_fs_save_generation',
             'NSFileCoordinatorReadingForUploading',
             'UIActivityViewController',
             'popoverPresentationController',
@@ -727,6 +730,8 @@ class CrossTargetCompileAndShellPortSymbols(unittest.TestCase):
                     undef_users = [l for l in nm.stdout.splitlines() if 'runtime_users_' in l]
                     if is_port:
                         self.assertEqual(undef_users, [], f'{name} {src_name} leaked runtime_users_*: {undef_users}')
+                        undef_save = [l for l in nm.stdout.splitlines() if 'runtime_fs_save_' in l]
+                        self.assertEqual(undef_save, [], f'{name} {src_name} leaked undefined runtime_fs_save_*: {undef_save}')
                     elif src_name == 'user_profile_view.m':
                         self.assertTrue(len(undef_users) >= 5, f'{name} missing runtime_users_* calls')
 

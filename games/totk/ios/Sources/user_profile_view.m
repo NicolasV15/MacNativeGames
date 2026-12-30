@@ -14,6 +14,8 @@
    symbols while Zelda builds override strongly from runtime/fs_host.c and runtime/gamepad.m. */
 int runtime_fs_save_busy(void);
 __attribute__((weak)) int runtime_fs_save_busy(void) { return 0; }
+int runtime_fs_save_dirty(void);
+__attribute__((weak)) int runtime_fs_save_dirty(void) { return 0; }
 uint64_t runtime_fs_save_generation(void);
 __attribute__((weak)) uint64_t runtime_fs_save_generation(void) { return 0; }
 #if TARGET_OS_IPHONE
@@ -98,9 +100,13 @@ static NSError *save_export_error(NSInteger code, NSString *zh, NSString *en) {
 static const uint32_t kSaveExportDefaultWaitMs = 2500u;
 static const int kSaveExportMaxSnapshotAttempts = 3;
 
+static BOOL save_export_fs_quiescent(void) {
+    return !runtime_fs_save_busy() && !runtime_fs_save_dirty();
+}
+
 static BOOL save_export_wait_quiescent(uint32_t maxWaitMs, uint32_t *waitedMsOut) {
     uint32_t waited = 0;
-    if (!runtime_fs_save_busy()) {
+    if (save_export_fs_quiescent()) {
         if (waitedMsOut) *waitedMsOut = 0;
         return YES;
     }
@@ -110,13 +116,13 @@ static BOOL save_export_wait_quiescent(uint32_t maxWaitMs, uint32_t *waitedMsOut
         uint32_t chunk = remain < stepMs ? remain : stepMs;
         usleep((useconds_t)chunk * 1000u);
         waited += chunk;
-        if (!runtime_fs_save_busy()) {
+        if (save_export_fs_quiescent()) {
             if (waitedMsOut) *waitedMsOut = waited;
             return YES;
         }
     }
     if (waitedMsOut) *waitedMsOut = waited;
-    return !runtime_fs_save_busy();
+    return save_export_fs_quiescent();
 }
 
 /* Lightweight stat manifest of regular save files (excluding volatile temp/cache subtrees) so concurrent
@@ -219,8 +225,12 @@ NSURL *TOTKSaveExportCreateZipWithTimeout(NSURL *saveDirURL,
         remainingWaitMs = waited >= remainingWaitMs ? 0u : (remainingWaitMs - waited);
 
         uint64_t genBefore = runtime_fs_save_generation();
+        if (!save_export_fs_quiescent()) {
+            sawBusyOrRace = YES;
+            continue;
+        }
         NSDictionary<NSString *, NSString *> *manifestBefore = save_export_tree_manifest(saveDirURL);
-        if (runtime_fs_save_busy() || runtime_fs_save_generation() != genBefore) {
+        if (!save_export_fs_quiescent() || runtime_fs_save_generation() != genBefore) {
             sawBusyOrRace = YES;
             continue;
         }
@@ -228,16 +238,21 @@ NSURL *TOTKSaveExportCreateZipWithTimeout(NSURL *saveDirURL,
         [fm removeItemAtURL:stageRoot error:nil];
         NSError *copyStageErr = nil;
         BOOL staged = save_export_stage_directory(fm, saveDirURL, stagedSaveDir, &copyStageErr);
-        BOOL busyAfter = runtime_fs_save_busy();
+        BOOL busyOrDirtyAfter = !save_export_fs_quiescent();
         uint64_t genAfter = runtime_fs_save_generation();
         NSDictionary<NSString *, NSString *> *manifestAfter = staged ? save_export_tree_manifest(saveDirURL) : nil;
+        BOOL busyOrDirtyFinal = !save_export_fs_quiescent();
+        uint64_t genFinal = runtime_fs_save_generation();
 
-        if (staged && !busyAfter && genAfter == genBefore && [manifestBefore isEqualToDictionary:manifestAfter]) {
+        if (staged && !busyOrDirtyAfter && !busyOrDirtyFinal &&
+            genAfter == genBefore && genFinal == genBefore &&
+            [manifestBefore isEqualToDictionary:manifestAfter]) {
             snapshotReady = YES;
             break;
         }
         [fm removeItemAtURL:stageRoot error:nil];
-        if (busyAfter || genAfter != genBefore || (staged && ![manifestBefore isEqualToDictionary:manifestAfter])) {
+        if (busyOrDirtyAfter || busyOrDirtyFinal || genAfter != genBefore || genFinal != genBefore ||
+            (staged && ![manifestBefore isEqualToDictionary:manifestAfter])) {
             sawBusyOrRace = YES;
             continue;
         }
