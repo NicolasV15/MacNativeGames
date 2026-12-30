@@ -234,12 +234,42 @@ targets:
 '''
 
 
+_TOTK_BUILD_IPA = None
+
+
+def _totk_build_ipa():
+    """Load games/totk/ios/tools/build_ipa.py by path (avoiding collision with a port's own build_ipa.py)."""
+    global _TOTK_BUILD_IPA
+    if _TOTK_BUILD_IPA is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('totk_build_ipa', TOOLS / 'build_ipa.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _TOTK_BUILD_IPA = mod
+    return _TOTK_BUILD_IPA
+
+
+def render_icons(icon, icons_dir, logs, env):
+    """Render every iOS Home Screen icon PNG using build_ipa.py's sandbox-safe png_icon()."""
+    shutil.rmtree(icons_dir, ignore_errors=True)
+    icons_dir.mkdir(parents=True, exist_ok=True)
+    icon = Path(icon)
+    if not icon.is_file():
+        return []
+    png_icon = _totk_build_ipa().png_icon
+    written = []
+    for name, px in ICONS:
+        out = icons_dir / name
+        png_icon(icon, px, out, logs / f'icon-{px}.log', env)
+        written.append(out)
+    return written
+
+
 def settings_pane(port, bundle):
     """The shared Settings pane (games/totk/ios/Settings.bundle, build_ipa.py pane_for), with the port's changes, in the
     device's language (settings_strings.py), as every Zelda port's."""
-    import importlib.util, plistlib
-    spec = importlib.util.spec_from_file_location('totk_build_ipa', TOOLS / 'build_ipa.py')
-    totk = importlib.util.module_from_spec(spec); spec.loader.exec_module(totk)
+    import plistlib
+    totk = _totk_build_ipa()
     shutil.rmtree(bundle, ignore_errors=True); shutil.copytree(TOTK / 'ios/Settings.bundle', bundle)
     root = totk.pane_for(plistlib.loads((bundle / 'Root.plist').read_bytes()), port.pane_app or port.game)
     specs = root['PreferenceSpecifiers']
@@ -452,10 +482,7 @@ def main(port, argv=None):
         clone(deps / 'lib' / lib, gen / 'deps/lib' / lib)
 
     icon, icons = L.icon or L.build / 'AppIcon.icns', gen / 'icons'   # the game's own, from its control data
-    shutil.rmtree(icons, ignore_errors=True); icons.mkdir()
-    if icon.is_file():
-        for n, px in ICONS:
-            run(['sips', '-s', 'format', 'png', '-z', str(px), str(px), icon, '--out', icons / n], work, logs / 'icon.log', env)
+    render_icons(icon, icons, logs, env)
     shutil.copy2(SHELL / 'Info.plist', gen / 'Info.plist')   # xcodegen writes the properties into it
     settings_pane(port, gen / 'Settings.bundle')
     xcconfig = gen / 'port.xcconfig'
