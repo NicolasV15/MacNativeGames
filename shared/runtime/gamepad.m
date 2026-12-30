@@ -50,6 +50,9 @@
 #include <TargetConditionals.h>
 #else
 #if defined(GAME_OT0) || defined(GAME_PLA) || defined(GAME_PSV)
+#if defined(GAME_PLA)
+#include <TargetConditionals.h>
+#endif
 #elif defined(GAME_XC3)
 #include <TargetConditionals.h>
 #if TARGET_OS_OSX
@@ -93,6 +96,9 @@
 #include <stdatomic.h>
 #else
 #if defined(GAME_OT0) || defined(GAME_PLA) || defined(GAME_PSV)
+#if defined(GAME_PLA) && TARGET_OS_IPHONE
+#include <stdatomic.h>
+#endif
 #elif defined(GAME_SSBU) || defined(GAME_TMNT) || defined(GAME_XC3)
 #include <stdatomic.h>
 #else
@@ -2176,6 +2182,10 @@ static void map_buttons(PadMapping *map, const PadSample *source) {
 #if defined(GAME_OT0) || defined(GAME_PLA)
 static RuntimeGamepadState gamepadState;
 static uint64_t pressedEdges;
+#if defined(GAME_PLA) && TARGET_OS_IPHONE
+static RuntimeGamepadState textPad;
+static _Atomic int textCapture;       /* gamepadLock: 1 UI owns input, 2 wait for release, 0 game */
+#endif
 static BOOL started;
 static uint16_t controllerMap[CONTROLLER_BUTTONS];
 static uint8_t controllerModes[CONTROLLER_BUTTONS];
@@ -3713,8 +3723,9 @@ static void gamepad_mapping_reset(void) {   /* main thread */
    Wires GCMouse connect/disconnect and mouseMovedHandler / leftButton / rightButton / middleButton /
    auxiliaryButtons / scroll into the existing runtime_mouse_* state machine (gamepad_mouse.h), strictly
    gated on runtime_mouse_enabled() and !textCapture. Also wires GCKeyCodeOne (key 1) to weak
-   runtime_settings_toggle() when !textCapture and !keyboardPaused, and releases held keys/mouse buttons
-   immediately when runtime_gamepad_text_capture(1) activates for an in-game drawer. */
+   runtime_settings_toggle() when !keyboardPaused (opening AND closing the drawer while only a real
+   UIKit text field blocks key 1), and clears held/pending window keys and mouse buttons immediately when
+   runtime_gamepad_text_capture(1) activates for an in-game drawer. */
 extern void runtime_settings_toggle(void) __attribute__((weak_import));
 static NSMutableArray<GCMouse *> *iosAttachedMice;
 static BOOL iosKeyOneDown;
@@ -3834,7 +3845,7 @@ static int gamepad_zelda_ios_key_hook(GCKeyCode code, BOOL pressed) {
     if (code == GCKeyCodeOne) {
         BOOL wasDown = iosKeyOneDown;
         iosKeyOneDown = pressed;
-        if (pressed && !wasDown && !keyboardPaused && !atomic_load(&textCapture)) {
+        if (pressed && !wasDown && !keyboardPaused) {
             if (&runtime_settings_toggle != NULL) runtime_settings_toggle();
         }
         return 1;
@@ -3848,13 +3859,14 @@ static void gamepad_zelda_ios_keyboard_detach(void) {
 }
 
 static void gamepad_zelda_ios_text_capture_enter(void) {
-    iosKeyOneDown = NO;
     iosMouseScrollGen++;
     iosMouseScrollUpDown = NO;
     iosMouseScrollDownDown = NO;
-    for (unsigned mac = 0; mac < 128; mac++) runtime_input_key(mac, 0);
     if (NSThread.isMainThread) runtime_mouse_release();
     else dispatch_async(dispatch_get_main_queue(), ^{ runtime_mouse_release(); });
+    /* Clear held keys, mouse buttons, AND latched pending edges in input.c so the first frame after
+       opening the drawer never leaks presses. */
+    runtime_input_clear_window();
 }
 #endif
 
@@ -4904,7 +4916,11 @@ static void map_buttons(PadMapping *map, const PadSample *source) {
             map->tapUntil[i] = now + 400000000ULL;
 #else
 #if defined(GAME_OT0) || defined(GAME_PLA) || defined(GAME_PSV) || defined(GAME_SSBU) || defined(GAME_TMNT)
+#if defined(GAME_PLA) && TARGET_OS_IPHONE
+        if (!atomic_load(&textCapture) && kind == CONTROLLER_TAP && (edges & bit)) {
+#else
         if (kind == CONTROLLER_TAP && (edges & bit)) {
+#endif
             tapUntil[i] = now + 400000000ULL;
 #elif defined(GAME_XC3)
         if (!textCapture && !(settingsShortcutEnabled && settings_trigger_down(physical, trigger)) && kind == CONTROLLER_TAP && (edges & bit)) {
@@ -4940,7 +4956,11 @@ static void map_buttons(PadMapping *map, const PadSample *source) {
             if (map->toggleOn[i] && moving) map->toggleMoved[i] = 1;
 #else
 #if defined(GAME_OT0) || defined(GAME_PLA) || defined(GAME_PSV) || defined(GAME_SSBU) || defined(GAME_TMNT)
+#if defined(GAME_PLA) && TARGET_OS_IPHONE
+            if (!atomic_load(&textCapture) && (edges & bit)) { toggleOn[i] = !toggleOn[i]; toggleMoved[i] = moving; }
+#else
             if (edges & bit) { toggleOn[i] = !toggleOn[i]; toggleMoved[i] = moving; }
+#endif
             if (toggleOn[i] && moving) toggleMoved[i] = 1;
 #elif defined(GAME_XC3)
             if (!textCapture && !(settingsShortcutEnabled && settings_trigger_down(physical, trigger)) && (edges & bit)) { toggleOn[i] = !toggleOn[i]; toggleMoved[i] = moving; }
@@ -5160,8 +5180,19 @@ static void refresh_gamepads(void) {
     uint64_t shotWait = shotStarted ? controller_hold_wait(screenshotHold, now, shotNeed) : UINT64_MAX;
 #else
 #if defined(GAME_OT0) || defined(GAME_PLA) || defined(GAME_PSV)
+#if defined(GAME_PLA) && TARGET_OS_IPHONE
+    textPad = next; textPad.buttons = physical & 0x1ffffu;
+    if (textCapture) {
+        pressedEdges = 0;
+        gamepadState = (RuntimeGamepadState){.connected = next.connected};
+    } else {
+        pressedEdges |= next.buttons & ~gamepadState.buttons;
+        gamepadState = next;
+    }
+#else
     pressedEdges |= next.buttons & ~gamepadState.buttons;
     gamepadState = next;
+#endif
 #elif defined(GAME_XC3)
     int chord = settingsShortcutEnabled && settings_trigger_down(physical, trigger);
     if (chord && !settingsShortcutDown) {
@@ -5247,14 +5278,19 @@ static void refresh_gamepads(void) {
 #ifdef GAMEPAD_GAME_TOUCHPAD
     gamepad_game_touchpad_update(touchpad);
 #endif
-    pressedEdges |= next.buttons & ~gamepadState.buttons;
 #if defined(GAME_BOTW) || defined(GAME_BOTW2)
     int tiltCancel = !atomic_load(&textCapture) && (next.buttons & ~gamepadState.buttons & 2) != 0;   /* the game's B (Cancel) pressed, not a panel pick */
     int tiltAnyConnected = next.connected || touchState.connected;
 #endif
     int changed = next.buttons != gamepadState.buttons || next.lx != gamepadState.lx || next.ly != gamepadState.ly ||
                   next.rx != gamepadState.rx || next.ry != gamepadState.ry;
-    gamepadState = next;
+    if (textCapture) {
+        pressedEdges = 0;
+        gamepadState = (RuntimeGamepadState){.connected = next.connected};
+    } else {
+        pressedEdges |= next.buttons & ~gamepadState.buttons;
+        gamepadState = next;
+    }
     gamepadRawLeftAt = rawAt; gamepadRawRightAt = rawRightAt;
     gamepadNativeLx = nativeLx; gamepadNativeLy = nativeLy; gamepadNativeRx = nativeRx; gamepadNativeRy = nativeRy;
 #endif
@@ -6348,6 +6384,9 @@ void runtime_gamepad_clear(void) { runtime_gamepad_clear_player(-1); }
 #if defined(GAME_OT0) || defined(GAME_PLA) || defined(GAME_PSV)
     gamepadState = (RuntimeGamepadState){0};
     pressedEdges = 0;
+#if defined(GAME_PLA) && TARGET_OS_IPHONE
+    textPad = (RuntimeGamepadState){0};
+#endif
     pthread_mutex_unlock(&gamepadLock);
 }
 
@@ -6500,6 +6539,7 @@ void runtime_gamepad_clear(void) { runtime_gamepad_clear_player(-1); }
 #endif
 #endif
 void runtime_touch_pad_set(const RuntimeGamepadState *s) {
+    int suppressTouch = 0;
 #if defined(GAME_BOTW) || defined(GAME_BOTW2)
     uint64_t now = runtime_now_ns();
     int touchTiltPressed = 0, touchTiltCancel = 0, touchAnyConnected = 0;
@@ -6512,7 +6552,13 @@ void runtime_touch_pad_set(const RuntimeGamepadState *s) {
     mappings[0].pressedEdges |= s->buttons & ~touchState.buttons;
 #else
 #if defined(GAME_OT0) || defined(GAME_PLA) || defined(GAME_PSV) || defined(GAME_SSBU) || defined(GAME_TMNT) || defined(GAME_XC3)
+#if defined(GAME_PLA) && TARGET_OS_IPHONE
+    suppressTouch = atomic_load(&textCapture) != 0;
+    if (suppressTouch) pressedEdges = 0;
+    else pressedEdges |= s->buttons & ~touchState.buttons;
+#else
     pressedEdges |= s->buttons & ~touchState.buttons;
+#endif
 #else
 #if defined(GAME_ALC) || defined(GAME_BY3) || defined(GAME_DREAD) || defined(GAME_XCX)
     pressedEdges |= s->buttons & ~touchState.buttons;
@@ -6523,7 +6569,9 @@ void runtime_touch_pad_set(const RuntimeGamepadState *s) {
 #if defined(GAME_MK8DX) || defined(GAME_ODYSSEY)
     mappings[0].pressedEdges |= s->buttons & ~touchState.buttons;
 #else
-    pressedEdges |= s->buttons & ~touchState.buttons;
+    suppressTouch = atomic_load(&textCapture) != 0;
+    if (suppressTouch) pressedEdges = 0;
+    else pressedEdges |= s->buttons & ~touchState.buttons;
 #if defined(GAME_BOTW) || defined(GAME_BOTW2)
     uint64_t touchEdges = s->buttons & ~touchState.buttons;
     touchTiltPressed = gyro_tilt_chord(&touchTiltChord, s->buttons, touchEdges, now) && !atomic_load(&textCapture);
@@ -6536,7 +6584,7 @@ void runtime_touch_pad_set(const RuntimeGamepadState *s) {
 #endif
 #endif
 #endif
-    touchState = *s;
+    touchState = suppressTouch ? (RuntimeGamepadState){.connected = s->connected} : *s;
     pthread_mutex_unlock(&gamepadLock);
 #if defined(GAME_BOTW) || defined(GAME_BOTW2)
     if (touchTiltPressed) tilt_toggle("L + ZL");
@@ -6771,6 +6819,22 @@ void runtime_gamepad_read_player(int player, RuntimeGamepadState *out) {
 void runtime_gamepad_read(RuntimeGamepadState *out) { runtime_gamepad_read_player(0, out); }
 #else
 #if defined(GAME_OT0) || defined(GAME_PLA) || defined(GAME_PSV)
+#if defined(GAME_PLA) && TARGET_OS_IPHONE
+void runtime_gamepad_text_capture(int on);
+void runtime_gamepad_text_capture(int on) {
+    pthread_mutex_lock(&gamepadLock);
+    textCapture = on ? 1 : 2;
+    pressedEdges = 0;
+    if (on) {
+        gamepadState = (RuntimeGamepadState){.connected = gamepadState.connected};
+        touchState = (RuntimeGamepadState){.connected = touchState.connected};
+    }
+    pthread_mutex_unlock(&gamepadLock);
+    /* UI actions must not start persistent gameplay tap/toggle bindings. */
+    memset(tapUntil, 0, sizeof tapUntil); memset(toggleOn, 0, sizeof toggleOn); memset(toggleMoved, 0, sizeof toggleMoved);
+    refresh_gamepads();
+}
+#endif
 void runtime_gamepad_read(RuntimeGamepadState *out) {
     pthread_mutex_lock(&gamepadLock);
     *out = gamepadState;
@@ -6779,6 +6843,13 @@ void runtime_gamepad_read(RuntimeGamepadState *out) {
     out->rx = stronger_axis(out->rx, touchState.rx); out->ry = stronger_axis(out->ry, touchState.ry);
     if (touchState.connected) out->connected = 1;
     pressedEdges = 0;
+#if defined(GAME_PLA) && TARGET_OS_IPHONE
+    if (textCapture) {
+        if (textCapture == 2 && !textPad.buttons && !textPad.lx && !textPad.ly && !textPad.rx && !textPad.ry)
+            textCapture = 0;
+        *out = (RuntimeGamepadState){.connected = out->connected};
+    }
+#endif
     pthread_mutex_unlock(&gamepadLock);
 }
 #elif defined(GAME_XC3)
@@ -6959,8 +7030,17 @@ void runtime_gamepad_read(RuntimeGamepadState *out) {
 #if defined(GAME_MK8DX) || defined(GAME_ODYSSEY)
     textEdges = 0;
     memset(mappings, 0, sizeof mappings);
+    if (on) {
+        touchState = (RuntimeGamepadState){.connected = touchState.connected};
+        mouse_reset_locked();
+    }
 #else
     textEdges = pressedEdges = 0;
+    if (on) {
+        gamepadState = (RuntimeGamepadState){.connected = gamepadState.connected};
+        touchState = (RuntimeGamepadState){.connected = touchState.connected};
+        mouse_reset_locked();
+    }
 #endif
     pthread_mutex_unlock(&gamepadLock);
 #if defined(GAME_MK8DX) || defined(GAME_ODYSSEY)

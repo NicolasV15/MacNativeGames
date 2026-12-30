@@ -146,51 +146,79 @@ int main(void) { @autoreleasepool {
     ios_mouse_scroll(0.0f, 0.0f);
     assert((mouseButtons & ((1u << 3) | (1u << 4))) == 0);
 
-    /* 4. Hold keyboard W, mouse left button, mouse movement, scroll, AND touch pad sticks/buttons,
-       then open drawer via runtime_gamepad_text_capture(1): ALL game-layer inputs are cleared & blocked. */
+    /* 4. Hold keyboard W (stick) + keyboard J (button -> pending edge), mouse move + left button + scroll,
+       touch pad sticks/buttons, AND controller state/pressedEdges, then open drawer via
+       runtime_gamepad_text_capture(1) WITHOUT draining first: the VERY FIRST frame read after opening the
+       drawer must be completely zeroed (no leaked pending/pressed button or stick state). */
     runtime_input_key(13, 1);   /* W -> left stick up */
+    runtime_input_key(38, 1);   /* J -> A button (latches pending edge in input.c) */
     ios_mouse_moved(25.0f, -15.0f);
     mouse_tick();
-    ios_mouse_button(0, YES);
+    ios_mouse_button(0, YES);   /* left click (latches pending edge in input.c) */
     ios_mouse_scroll(0.0f, 1.0f);
     RuntimeGamepadState ts = {.connected = 1, .buttons = 1ull << 0, .lx = 24000, .ly = -16000, .rx = 10000, .ry = 8000};
     runtime_touch_pad_set(&ts);
-    probe_input_read(&buttons, &lx, &ly, &rx, &ry);
-    assert(buttons != 0 && lx != 0 && ly != 0 && rx != 0 && ry != 0);
+    pthread_mutex_lock(&gamepadLock);
+    gamepadState = (RuntimeGamepadState){.connected = 1, .buttons = 1ull << 3, .lx = -20000, .ly = 20000, .rx = -12000, .ry = 12000};
+    pressedEdges = 1ull << 2;
+    pthread_mutex_unlock(&gamepadLock);
 
     runtime_gamepad_text_capture(1);
     assert(runtime_gamepad_game_input() == 0);
     assert(mouseButtons == 0);
-    /* Drain any pending edge from before capture and verify steady state is completely zeroed. */
-    probe_input_read(&buttons, &lx, &ly, &rx, &ry);
+    /* VERY FIRST read immediately after entering textCapture(1) must leak ZERO buttons or sticks! */
     probe_input_read(&buttons, &lx, &ly, &rx, &ry);
     assert(buttons == 0 && lx == 0 && ly == 0 && rx == 0 && ry == 0);
 
-    /* New key 1, normal keys, mouse movement, mouse buttons, scroll, and touch input are blocked during textCapture(1). */
+    /* Key 1 CAN toggle runtime_settings_toggle() during textCapture(1) (to close the drawer) when !keyboardPaused,
+       without double-toggling on key repeat; real UITextField pause (keyboardPaused) still blocks key 1. */
     assert(gamepad_zelda_ios_key_hook(GCKeyCodeOne, YES) == 1);
-    assert(settingsToggleCount == 2);
+    assert(settingsToggleCount == 3);
+    assert(gamepad_zelda_ios_key_hook(GCKeyCodeOne, YES) == 1);   /* repeat while held does not double-toggle */
+    assert(settingsToggleCount == 3);
     assert(gamepad_zelda_ios_key_hook(GCKeyCodeOne, NO) == 1);
+    runtime_keyboard_capture(1);
+    assert(gamepad_zelda_ios_key_hook(GCKeyCodeOne, YES) == 1);
+    assert(settingsToggleCount == 3);   /* UITextField pause blocks key 1 */
+    assert(gamepad_zelda_ios_key_hook(GCKeyCodeOne, NO) == 1);
+    runtime_keyboard_capture(0);
+
+    /* Normal keys, mouse movement, mouse buttons, scroll, and touch input are blocked during textCapture(1). */
     assert(gamepad_zelda_ios_key_hook(GCKeyCodeKeyW, YES) == 1);
     ios_mouse_moved(30.0f, 30.0f);
     mouse_tick();
     ios_mouse_button(0, YES);
     ios_mouse_button(1, YES);
     ios_mouse_scroll(0.0f, 1.0f);
+    runtime_touch_pad_set(&ts);
     assert(mouseButtons == 0);
     probe_input_read(&buttons, &lx, &ly, &rx, &ry);
     assert(buttons == 0 && lx == 0 && ly == 0 && rx == 0 && ry == 0);
 
-    /* 5. Close drawer via runtime_gamepad_text_capture(0): once physical inputs release, game input resumes. */
-    ts = (RuntimeGamepadState){0};
-    runtime_touch_pad_set(&ts);
+    /* 5. Close drawer via runtime_gamepad_text_capture(0): stale touch state cleared on enter must not leak,
+       and once physical inputs release, game input resumes. */
     runtime_gamepad_text_capture(0);
     probe_input_read(&buttons, &lx, &ly, &rx, &ry);   /* transitions textCapture 2 -> 0 */
+    assert(buttons == 0 && lx == 0 && ly == 0 && rx == 0 && ry == 0);
+    assert(runtime_gamepad_game_input() == 1);
+    probe_input_read(&buttons, &lx, &ly, &rx, &ry);
+    assert(buttons == 0 && lx == 0 && ly == 0 && rx == 0 && ry == 0);
+
+    /* Key 1 opening drawer synchronously inside toggle callback must NOT lose iosKeyOneDown on repeat! */
+    assert(gamepad_zelda_ios_key_hook(GCKeyCodeOne, YES) == 1);
+    assert(settingsToggleCount == 4);
+    runtime_gamepad_text_capture(1);   /* simulate toggle opening drawer while key 1 is still held */
+    assert(gamepad_zelda_ios_key_hook(GCKeyCodeOne, YES) == 1);   /* repeat while held MUST NOT close */
+    assert(settingsToggleCount == 4);
+    assert(gamepad_zelda_ios_key_hook(GCKeyCodeOne, NO) == 1);
+    assert(gamepad_zelda_ios_key_hook(GCKeyCodeOne, YES) == 1);   /* fresh press closes drawer */
+    assert(settingsToggleCount == 5);
+    assert(gamepad_zelda_ios_key_hook(GCKeyCodeOne, NO) == 1);
+    runtime_gamepad_text_capture(0);
+    probe_input_read(&buttons, &lx, &ly, &rx, &ry);
     assert(runtime_gamepad_game_input() == 1);
 
-    /* Key 1 and GCMouse work again after drawer closes. */
-    assert(gamepad_zelda_ios_key_hook(GCKeyCodeOne, YES) == 1);
-    assert(settingsToggleCount == 3);
-    assert(gamepad_zelda_ios_key_hook(GCKeyCodeOne, NO) == 1);
+    /* Normal keys and GCMouse work again after drawer closes. */
     assert(gamepad_zelda_ios_key_hook(GCKeyCodeKeyW, YES) == 0);  /* not blocked; falls through to mac_key_code */
     ios_mouse_moved(20.0f, 0.0f);
     mouse_tick();
@@ -550,6 +578,17 @@ class IosGcMouseAndDrawerCompileAndSymbolTests(unittest.TestCase):
                     self.assertEqual(r.returncode, 0, f'{port} failed:\n{r.stderr}')
                     nm_m = subprocess.check_output(['nm', '-m', str(obj)], text=True)
                     self.assertNotIn('GCMouse', nm_m)
+                    if port == 'pla':
+                        self.assertIn('external _runtime_gamepad_text_capture', nm_m)
+                        # Also verify GAME_PLA macosx build stays clean.
+                        mac_obj = tmp / 'macosx_pla_gamepad.o'
+                        r_mac = subprocess.run([
+                            'xcrun', '--sdk', 'macosx', 'clang', '-arch', 'arm64', '-isysroot', mac_sdk,
+                            '-std=gnu11', '-fobjc-arc', '-Wall', '-Wextra', '-Werror',
+                            '-Wno-deprecated-declarations', '-DGAME_PLA=1',
+                            '-I', str(pdir), '-c', str(pdir / 'gamepad.m'), '-o', str(mac_obj),
+                        ], capture_output=True, text=True, timeout=60)
+                        self.assertEqual(r_mac.returncode, 0, f'macosx pla failed:\n{r_mac.stderr}')
 
             # Non-Zelda TOTK-runtime siblings (DKB / Pokopia) must also exclude Zelda iOS GCMouse hook.
             for sibling, sdef in (('dkb', 'GAME_DKB'), ('pkp', 'GAME_POKOPIA')):
@@ -685,6 +724,112 @@ class IosGcMouseAndDrawerBehavioralTests(unittest.TestCase):
             r2 = subprocess.run([str(weak_exe)], capture_output=True, text=True, timeout=30)
             self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
             self.assertIn('pass: drawer_gamepad_nav weak shell_port', r2.stdout)
+
+    def test_pla_ios_honors_text_capture_and_suppresses_drawer_input(self):
+        """Regression for W3 R1 #6: GAME_PLA iOS gamepad.m implements strong runtime_gamepad_text_capture()
+        so TOTKDrawerGamepadNav suppresses PLA gameplay input on frame 1 and waits for release on close."""
+        pla_probe = textwrap.dedent(r"""
+        #import <UIKit/UIKit.h>
+        #import <GameController/GameController.h>
+        #include <TargetConditionals.h>
+        #include "runtime.h"
+        #import "drawer_gamepad_nav.h"
+        #include <assert.h>
+        #include <stdio.h>
+        #include <stdlib.h>
+
+        #if !TARGET_OS_IPHONE
+        #error "Expected TARGET_OS_IPHONE == 1 (Mac Catalyst probe)"
+        #endif
+
+        static uint64_t fakeNow = 1000000000ull;
+        uint64_t runtime_now_ns(void) { return fakeNow; }
+        void runtime_fail(const char *reason) { fprintf(stderr, "runtime_fail: %s\n", reason); abort(); }
+        void runtime_feedback_attach(GCController *c) { (void)c; }
+        void runtime_feedback_detach(GCController *c) { (void)c; }
+        void runtime_feedback_quiet(void) {}
+        void runtime_input_key(unsigned code, int down) { (void)code; (void)down; }
+
+        #include "gamepad.m"
+
+        int main(void) { @autoreleasepool {
+            load_controller_map();
+            RuntimeGamepadState out = {0};
+
+            /* 1. Normal gameplay reads controller + touch input before drawer opens. */
+            RuntimeGamepadState ts = {.connected = 1, .buttons = 1ull << 0, .lx = 24000, .ly = -16000, .rx = 8000, .ry = -8000};
+            runtime_touch_pad_set(&ts);
+            pthread_mutex_lock(&gamepadLock);
+            gamepadState = (RuntimeGamepadState){.connected = 1, .buttons = 1ull << 1, .lx = -18000, .ly = 18000};
+            pressedEdges = 1ull << 2;
+            textPad = (RuntimeGamepadState){.connected = 1, .buttons = 1ull << 1, .lx = -18000, .ly = 18000};
+            pthread_mutex_unlock(&gamepadLock);
+
+            /* Open drawer via TOTKDrawerGamepadNav: overrides weak stub with PLA strong implementation. */
+            UISwitch *sw = [UISwitch new];
+            TOTKDrawerGamepadNav *nav = [[TOTKDrawerGamepadNav alloc] initWithControls:@[sw] onDismiss:nil];
+            [nav start];
+            assert(atomic_load(&textCapture) == 1);
+
+            /* 2. Very first read after opening drawer leaks ZERO buttons or sticks! */
+            runtime_gamepad_read(&out);
+            assert(out.buttons == 0 && out.lx == 0 && out.ly == 0 && out.rx == 0 && out.ry == 0);
+
+            /* 3. Drawer navigation presses (controller + touch) must not leak into PLA gameplay. */
+            runtime_touch_pad_set(&ts);
+            pthread_mutex_lock(&gamepadLock);
+            textPad = (RuntimeGamepadState){.connected = 1, .buttons = 1ull << 0, .lx = 30000};
+            gamepadState = (RuntimeGamepadState){.connected = 1, .buttons = 1ull << 0, .lx = 30000};
+            pressedEdges = 1ull << 0;
+            pthread_mutex_unlock(&gamepadLock);
+            runtime_gamepad_read(&out);
+            assert(out.buttons == 0 && out.lx == 0 && out.ly == 0 && out.rx == 0 && out.ry == 0);
+
+            /* 4. Closing drawer waits for physical button release (textCapture == 2 -> 0). */
+            [nav stop];
+            assert(atomic_load(&textCapture) == 2);
+            pthread_mutex_lock(&gamepadLock);
+            textPad = (RuntimeGamepadState){.connected = 1, .buttons = 1ull << 1};
+            gamepadState = (RuntimeGamepadState){.connected = 1, .buttons = 1ull << 1};
+            pthread_mutex_unlock(&gamepadLock);
+            runtime_gamepad_read(&out);
+            assert(out.buttons == 0 && atomic_load(&textCapture) == 2);
+
+            pthread_mutex_lock(&gamepadLock);
+            textPad = (RuntimeGamepadState){.connected = 1};
+            gamepadState = (RuntimeGamepadState){.connected = 1};
+            pthread_mutex_unlock(&gamepadLock);
+            runtime_gamepad_read(&out);
+            assert(out.buttons == 0 && atomic_load(&textCapture) == 0);
+
+            /* 5. After release, gameplay input resumes normally. */
+            runtime_touch_pad_set(&ts);
+            runtime_gamepad_read(&out);
+            assert((out.buttons & 1ull) != 0 && out.lx == 24000);
+
+            puts("pass: pla ios text_capture suppression");
+            return 0;
+        }}
+        """)
+        pla_dir = ROOT / 'games/pla/runtime'
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            probe_m = tmp / 'probe_pla_text_capture.m'
+            exe = tmp / 'probe_pla_text_capture'
+            probe_m.write_text(pla_probe)
+            cmd = [
+                *self._catalyst_base(), '-std=gnu11', '-DGAME_PLA=1',
+                '-I', str(pla_dir), '-I', str(IOS_SRC),
+                str(IOS_SRC / 'drawer_gamepad_nav.m'), str(probe_m),
+                '-framework', 'UIKit', '-framework', 'Foundation',
+                '-framework', 'GameController', '-framework', 'QuartzCore', '-framework', 'CoreGraphics',
+                '-o', str(exe),
+            ]
+            build = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            self.assertEqual(build.returncode, 0, f'pla probe compile failed:\n{build.stderr}')
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn('pass: pla ios text_capture suppression', run.stdout)
 
 
 if __name__ == '__main__':

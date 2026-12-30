@@ -1004,5 +1004,50 @@ class Track0ToolingMappings(unittest.TestCase):
                 self.assertEqual(fill_shaders.game_for_bundle_id(bundle_id), want)
 
 
+class MainBuildIdPackaging(unittest.TestCase):
+    """Regression for W3 R1 #10: build_ipa.py must place main.build-id into GameData/game-data/main.build-id
+    so TOTK_GAME_DATA/main.build-id works for TotK v0/v121 and all versions in cheats.c."""
+
+    def test_copy_main_build_id_copies_file_extracts_nso_and_handles_missing(self):
+        for ver in ('v0', 'v121', 'v143', 'botw160', 'botw190', 'tk2', 'bw2'):
+            with self.subTest(version=ver), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                tree = root / 'tree'
+                dst_gd = root / 'res/game-data'
+                dst_gd.mkdir(parents=True)
+
+                # 1. Missing both main.build-id and retail NSO -> returns None without error.
+                self.assertIsNone(build_ipa.copy_main_build_id(tree, ver, dst_gd))
+                self.assertFalse((dst_gd / 'main.build-id').exists())
+
+                # 2. Retail NSO0 binary present without prebuilt main.build-id -> extracts 20-byte build ID at 0x40.
+                exefs = tree / f'extracted/{ver}/exefs'
+                exefs.mkdir(parents=True)
+                bid_bytes = bytes.fromhex('0123456789abcdef112233445566778899aabbcc')
+                nso = b'NSO0' + (b'\x00' * (0x40 - 4)) + bid_bytes + (b'\x00' * 0x20)
+                (exefs / 'main').write_bytes(nso)
+                out = build_ipa.copy_main_build_id(tree, ver, dst_gd)
+                self.assertEqual(out, dst_gd / 'main.build-id')
+                self.assertEqual(out.read_text().strip(), bid_bytes.hex().upper())
+
+                # 3. Existing res/game-data/main.build-id is preserved.
+                (dst_gd / 'main.build-id').write_text('AAAAAAAAAAAAAAAA000000000000000000000000\n')
+                out_keep = build_ipa.copy_main_build_id(tree, ver, dst_gd)
+                self.assertEqual(out_keep.read_text().strip(), 'AAAAAAAAAAAAAAAA000000000000000000000000')
+
+                # 4. Prebuilt extracted/<ver>/exefs/main.build-id takes precedence over NSO when dst lacks it.
+                (dst_gd / 'main.build-id').unlink()
+                (exefs / 'main.build-id').write_text('FEDCBA987654321000112233445566778899AABB\n')
+                out_file = build_ipa.copy_main_build_id(tree, ver, dst_gd)
+                self.assertEqual(out_file.read_text().strip(), 'FEDCBA987654321000112233445566778899AABB')
+
+    def test_build_ipa_main_wires_copy_main_build_id_into_res_game_data(self):
+        src = (TOOLS / 'build_ipa.py').read_text()
+        self.assertIn("copy_tree(game_data,res/'game-data')", src)
+        self.assertIn("copy_main_build_id(tree,a.version,res/'game-data')", src)
+        self.assertLess(src.index("copy_tree(game_data,res/'game-data')"),
+                        src.index("copy_main_build_id(tree,a.version,res/'game-data')"))
+
+
 if __name__ == '__main__':
     unittest.main()

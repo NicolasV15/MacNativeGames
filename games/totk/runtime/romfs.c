@@ -238,35 +238,68 @@ static void mods_pre(size_t first,uint8_t out[32]) {
  for(size_t k=0;k<first;k++){CC_SHA256_Update(&c,&overlays[k].index,sizeof overlays[k].index);CC_SHA256_Update(&c,overlays[k].sha,64);}
  CC_SHA256_Final(out,&c);
 }
-static int mods_key(const char *dir,const uint8_t pre[32],uint8_t out[32]) {
- char p[4096];if(snprintf(p,sizeof p,"%s/manifest.tsv",dir)>=(int)sizeof p)return 0;FILE *m=fopen(p,"r");if(!m)return 0;
- CC_SHA256_CTX c;CC_SHA256_Init(&c);CC_SHA256_Update(&c,"TOTK-MODS-PROOF-2",17);CC_SHA256_Update(&c,pre,32);
- struct stat is;if(fstat(image_fd,&is)){fclose(m);return 0;}RomfsProof ip=proof_for(&is);ip.ctime_sec=ip.ctime_nsec=0;CC_SHA256_Update(&c,&ip,sizeof ip);
- if(nchunks){RomfsProof cp[MAX_CHUNKS];chunk_proofs(cp);CC_SHA256_Update(&c,cp,(CC_LONG)(nchunks*sizeof *cp));}
- char line[8192];
- while(fgets(line,sizeof line,m)){
-  CC_SHA256_Update(&c,line,(CC_LONG)strlen(line));if(line[0]=='#'||line[0]=='\n')continue;
-  char *t=strchr(line,'\t');if(!t)continue;*t=0;char f[8200];struct stat st;
-  if(snprintf(f,sizeof f,"%s/%s",dir,line)>=(int)sizeof f||stat(f,&st)||!S_ISREG(st.st_mode)){fclose(m);return 0;}
-  RomfsProof fp=proof_for(&st);fp.ctime_sec=fp.ctime_nsec=0;CC_SHA256_Update(&c,&fp,sizeof fp);
- }
- fclose(m);CC_SHA256_Final(out,&c);return 1;
+static RomfsProof mods_stat_proof(const struct stat *st) {
+ RomfsProof p=proof_for(st);p.ctime_sec=p.ctime_nsec=0;return p;
+}
+/* Hash the proof prefix from the already-read manifest bytes and the opened RomFS image fd(s). */
+static int mods_key_begin(CC_SHA256_CTX *c,const uint8_t pre[32],const uint8_t *mbuf,size_t mlen,
+                          RomfsProof *img_out,RomfsProof chunks_out[MAX_CHUNKS]) {
+ struct stat is;if(fstat(image_fd,&is))return 0;
+ *img_out=mods_stat_proof(&is);
+ CC_SHA256_Init(c);CC_SHA256_Update(c,"TOTK-MODS-PROOF-3",17);CC_SHA256_Update(c,pre,32);
+ CC_SHA256_Update(c,img_out,sizeof *img_out);
+ if(nchunks){chunk_proofs(chunks_out);CC_SHA256_Update(c,chunks_out,(CC_LONG)(nchunks*sizeof *chunks_out));}
+ uint64_t mlen64=(uint64_t)mlen;CC_SHA256_Update(c,&mlen64,sizeof mlen64);
+ for(size_t off=0;off<mlen;){size_t step=mlen-off>(1u<<20)?(1u<<20):mlen-off;CC_SHA256_Update(c,mbuf+off,(CC_LONG)step);off+=step;}
+ return 1;
+}
+static int mods_image_steady(const RomfsProof *img_before,const RomfsProof chunks_before[MAX_CHUNKS]) {
+ struct stat is;if(fstat(image_fd,&is))return 0;
+ RomfsProof img_after=mods_stat_proof(&is);
+ if(memcmp(&img_after,img_before,sizeof img_after)!=0)return 0;
+ if(nchunks){RomfsProof chunks_after[MAX_CHUNKS];chunk_proofs(chunks_after);
+  if(memcmp(chunks_after,chunks_before,nchunks*sizeof *chunks_after)!=0)return 0;}
+ return 1;
 }
 static int mods_proof_path(char *out,size_t n) {
  const char *d=getenv("TOTK_ROMFS_PROOF_DIR");return d&&*d&&snprintf(out,n,"%s/.mods-verified-v1",d)<(int)n;
 }
-static int mods_proof_matches(const uint8_t key[32]) {
- char p[4096];uint8_t saved[32];if(!mods_proof_path(p,sizeof p))return 0;
+static int mods_proof_read(uint8_t out[32]) {
+ char p[4096];if(!mods_proof_path(p,sizeof p))return 0;
  const char *v=getenv("TOTK_ROMFS_VERIFY");if(v&&!strcmp(v,"full"))return 0;
  int fd=open(p,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);if(fd<0)return 0;struct stat st;
- int ok=fstat(fd,&st)==0&&S_ISREG(st.st_mode)&&st.st_size==32&&read(fd,saved,32)==32;close(fd);
- return ok&&!memcmp(saved,key,32);
+ int ok=fstat(fd,&st)==0&&S_ISREG(st.st_mode)&&st.st_size==32&&read(fd,out,32)==32;close(fd);
+ return ok;
 }
 static void mods_proof_write(const uint8_t key[32]) {
  char p[4096],tmp[4200];if(!mods_proof_path(p,sizeof p)||snprintf(tmp,sizeof tmp,"%s.%ld.tmp",p,(long)getpid())>=(int)sizeof tmp)return;
  int out=open(tmp,O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600);if(out<0)return;
  int ok=write(out,key,32)==32&&fsync(out)==0;close(out);if(!ok||rename(tmp,p)!=0)unlink(tmp);
 }
+/* Read the already-opened manifest FILE* into memory once so proof hashing and manifest parsing always inspect the exact
+   same bytes with no path-reopen TOCTOU. */
+static uint8_t *mods_read_manifest(FILE *m,size_t *len_out) {
+ size_t len=0,cap=4096;uint8_t *buf=malloc(cap);need(buf!=NULL,"RomFS overlay manifest buffer");
+ for(;;){
+  if(len==cap){need(cap<(64u<<20),"RomFS overlay manifest too large");cap*=2;buf=realloc(buf,cap);need(buf!=NULL,"RomFS overlay manifest buffer");}
+  size_t got=fread(buf+len,1,cap-len,m);len+=got;
+  if(got==0){if(ferror(m)){free(buf);fclose(m);runtime_fail("RomFS overlay manifest read error");}break;}
+ }
+ *len_out=len;return buf;
+}
+static ManifestLineStatus manifest_buf_next(const uint8_t *buf,size_t len,size_t *pos,char *out,size_t cap) {
+ if(*pos>=len)return MANIFEST_LINE_EOF;
+ const uint8_t *start=buf+*pos;size_t avail=len-*pos;
+ const uint8_t *nl=memchr(start,'\n',avail);size_t take=nl?(size_t)(nl-start):avail;
+ if(memchr(start,'\0',take)!=NULL)return MANIFEST_LINE_ERR_NUL;
+ if(take>=cap)return MANIFEST_LINE_ERR_LONG;
+ if(take)memcpy(out,start,take);
+ *pos+=take+(nl?1:0);
+ if(take&&out[take-1]=='\r')take--;
+ out[take]='\0';
+ return MANIFEST_LINE_OK;
+}
+typedef struct { Overlay o; size_t over; int build; int add; } StagedOverlay;
 #endif
 static void overlay_load(const char *dir,int required,int mods) {
  char path[4096];need(snprintf(path,sizeof(path),"%s/manifest.tsv",dir)<(int)sizeof(path),"RomFS overlay path");errno=0;FILE *m=fopen(path,"r");
@@ -279,57 +312,165 @@ static void overlay_load(const char *dir,int required,int mods) {
  /* only the player's mods folder: the button icons (TOTK_ROMFS_BUTTON_ICONS) are also loaded as a mod, and a second record
     for them would overwrite this one at every start; they are small and hash in milliseconds */
  const char *mv=getenv("TOTK_ROMFS_MODS");
- uint8_t pre[32],mkey[32];mods_pre(first,pre);int mkeyok=mods&&mv&&!strcmp(dir,mv)&&mods_key(dir,pre,mkey),trusted=mkeyok&&mods_proof_matches(mkey);
+ int is_mods_proof=mods&&mv&&!strcmp(dir,mv);
+ uint8_t *mbuf=NULL;size_t mlen=0;
+ uint8_t pre[32],saved_proof[32];
+ CC_SHA256_CTX key_ctx;RomfsProof img_before={0},chunks_before[MAX_CHUNKS];
+ int can_write_proof=0,fast_pass=0;
+ StagedOverlay *staged=NULL;size_t nstaged=0,staged_cap=0;
+ if(is_mods_proof){
+  mbuf=mods_read_manifest(m,&mlen);fclose(m);m=NULL;
+  mods_pre(first,pre);
+  /* Fast proof pass (fast_pass=1): open each listed overlay fd, hash its actual fstat (dev, ino, size, mtime, birth)
+     alongside the already-read manifest bytes and image fd proof, and stage the exact Overlay identity from that fd.
+     Only if the resulting digest matches saved_proof (and the image did not move) do we commit staged[] and skip
+     sha_range; any mismatch discards staged[] and re-runs the same loop with fast_pass=0 for full sha_range. */
+  if(mods_proof_read(saved_proof)&&mods_key_begin(&key_ctx,pre,mbuf,mlen,&img_before,chunks_before))fast_pass=1;
+  else can_write_proof=mods_key_begin(&key_ctx,pre,mbuf,mlen,&img_before,chunks_before);
+ }
 #else
- const int trusted=0;
+ const int fast_pass=0;
 #endif
- ManifestReader mr;manifest_reader_init(&mr,m);
  for(;;){
-  ManifestLineStatus st_line=manifest_reader_next(&mr,line,sizeof line);
-  if(st_line==MANIFEST_LINE_EOF)break;
-  if(st_line==MANIFEST_LINE_ERR_IO){fclose(m);runtime_fail("RomFS overlay manifest read error");}
-  if(st_line==MANIFEST_LINE_ERR_NUL){fclose(m);runtime_fail("RomFS overlay manifest line contains NUL byte");}
-  if(st_line==MANIFEST_LINE_ERR_LONG){fclose(m);runtime_fail("RomFS overlay manifest line too long");}
-  if(!line[0]||line[0]=='#')continue;
-  const char *name=NULL,*sha=NULL,*orig=NULL;uint64_t size=0;
-  if(!manifest_parse_line(line,&name,&size,&sha,&orig)){fclose(m);runtime_fail("RomFS overlay manifest line");}
-  if(!path_ok(name)){fclose(m);runtime_fail("RomFS overlay path");}
-#ifdef GAME_BOTW2
-  if(mods&&bw2_overlay_path_blocked(name)){fprintf(stderr,"[totk] RomFS overlay: skipping protected NS2 file %s\n",name);continue;}
+#if ROMFS_MODS_PROOF_ENABLED
+  size_t mpos=0;int all_reg=1;
 #endif
-  uint64_t i=lower(name);int known=i<file_count&&!strcmp(entry_name(entry(i)),name),add=!strcmp(orig,"-");
-  if(!known&&!add){fprintf(stderr,"[totk] RomFS overlay: %s/manifest.tsv names %s, which the RomFS lacks; a new file has \"-\" as its original's SHA-256\n",dir,name);runtime_fail("RomFS overlay names a file the RomFS lacks");}
-  if(known&&add){fprintf(stderr,"[totk] RomFS overlay: %s/manifest.tsv adds %s, which the RomFS already has; give its original's SHA-256\n",dir,name);runtime_fail("RomFS overlay adds a file the RomFS already has");}
-  size_t over=SIZE_MAX;if(mods&&known)for(size_t k=0;k<first;k++)if(overlays[k].index==i&&(k<pack_files||!strcmp(overlays[k].sha,orig))){over=k;break;}
-  int build=over!=SIZE_MAX&&over>=pack_files;   /* its original is the build's file */
-  Entry e={0};if(known){e=entry(i);if(!build&&!trusted)sha_range(image_fd,e.offset,e.size,orig,"original");}else i=ADDED;
-  char file[8200];need(snprintf(file,sizeof(file),"%s/%s",dir,name)<(int)sizeof(file),"RomFS overlay file path");struct stat st;int fd=overlay_file_check(file,size,&st);
-  if(!trusted)sha_range(fd,0,size,sha,name);
+  ManifestReader mr;if(m)manifest_reader_init(&mr,m);
+  for(;;){
+#if ROMFS_MODS_PROOF_ENABLED
+   ManifestLineStatus st_line=mbuf?manifest_buf_next(mbuf,mlen,&mpos,line,sizeof line):manifest_reader_next(&mr,line,sizeof line);
+#else
+   ManifestLineStatus st_line=manifest_reader_next(&mr,line,sizeof line);
+#endif
+   if(st_line==MANIFEST_LINE_EOF)break;
+   if(st_line==MANIFEST_LINE_ERR_IO){if(m)fclose(m);
+#if ROMFS_MODS_PROOF_ENABLED
+    free(mbuf);
+#endif
+    runtime_fail("RomFS overlay manifest read error");}
+   if(st_line==MANIFEST_LINE_ERR_NUL){if(m)fclose(m);
+#if ROMFS_MODS_PROOF_ENABLED
+    free(mbuf);
+#endif
+    runtime_fail("RomFS overlay manifest line contains NUL byte");}
+   if(st_line==MANIFEST_LINE_ERR_LONG){if(m)fclose(m);
+#if ROMFS_MODS_PROOF_ENABLED
+    free(mbuf);
+#endif
+    runtime_fail("RomFS overlay manifest line too long");}
+   if(!line[0]||line[0]=='#')continue;
+   const char *name=NULL,*sha=NULL,*orig=NULL;uint64_t size=0;
+   if(!manifest_parse_line(line,&name,&size,&sha,&orig)){if(m)fclose(m);
+#if ROMFS_MODS_PROOF_ENABLED
+    free(mbuf);
+#endif
+    runtime_fail("RomFS overlay manifest line");}
+   if(!path_ok(name)){if(m)fclose(m);
+#if ROMFS_MODS_PROOF_ENABLED
+    free(mbuf);
+#endif
+    runtime_fail("RomFS overlay path");}
 #ifdef GAME_BOTW2
-  if(mods){
-   char why[256]="";
-   if(bw2_overlay_fd_blocked(name,fd,size,known?image_fd:-1,known?e.offset:0,known?e.size:0,src_pread,why,sizeof why)){
-    close(fd);fprintf(stderr,"[totk] RomFS overlay: skipping protected NS2 archive %s (%s)\n",name,why);continue;
+   if(mods&&bw2_overlay_path_blocked(name)){if(!fast_pass)fprintf(stderr,"[totk] RomFS overlay: skipping protected NS2 file %s\n",name);continue;}
+#endif
+   uint64_t i=lower(name);int known=i<file_count&&!strcmp(entry_name(entry(i)),name),add=!strcmp(orig,"-");
+   if(!known&&!add){if(m)fclose(m);
+#if ROMFS_MODS_PROOF_ENABLED
+    free(mbuf);
+#endif
+    fprintf(stderr,"[totk] RomFS overlay: %s/manifest.tsv names %s, which the RomFS lacks; a new file has \"-\" as its original's SHA-256\n",dir,name);runtime_fail("RomFS overlay names a file the RomFS lacks");}
+   if(known&&add){if(m)fclose(m);
+#if ROMFS_MODS_PROOF_ENABLED
+    free(mbuf);
+#endif
+    fprintf(stderr,"[totk] RomFS overlay: %s/manifest.tsv adds %s, which the RomFS already has; give its original's SHA-256\n",dir,name);runtime_fail("RomFS overlay adds a file the RomFS already has");}
+   size_t over=SIZE_MAX;if(mods&&known)for(size_t k=0;k<first;k++)if(overlays[k].index==i&&(k<pack_files||!strcmp(overlays[k].sha,orig))){over=k;break;}
+   int build=over!=SIZE_MAX&&over>=pack_files;   /* its original is the build's file */
+   Entry e={0};if(known){e=entry(i);if(!build&&!fast_pass)sha_range(image_fd,e.offset,e.size,orig,"original");}else i=ADDED;
+   char file[8200];need(snprintf(file,sizeof(file),"%s/%s",dir,name)<(int)sizeof(file),"RomFS overlay file path");struct stat st;int fd=overlay_file_check(file,size,&st);
+   if(!fast_pass)sha_range(fd,0,size,sha,name);
+#if ROMFS_MODS_PROOF_ENABLED
+   if(is_mods_proof){
+    RomfsProof fp_before=mods_stat_proof(&st);
+    if(fast_pass){
+     if(!S_ISREG(st.st_mode))all_reg=0;
+     CC_SHA256_Update(&key_ctx,&fp_before,sizeof fp_before);
+    }else{
+     struct stat st_after;need(fstat(fd,&st_after)==0,"RomFS overlay stat after hash");
+     RomfsProof fp_after=mods_stat_proof(&st_after);
+     if(memcmp(&fp_before,&fp_after,sizeof fp_before)!=0){close(fd);free(mbuf);runtime_fail("RomFS overlay file changed during verification");}
+     if(!S_ISREG(st.st_mode))can_write_proof=0;
+     else if(can_write_proof)CC_SHA256_Update(&key_ctx,&fp_before,sizeof fp_before);
+    }
    }
+#endif
+#ifdef GAME_BOTW2
+   if(mods){
+    char why[256]="";
+    if(bw2_overlay_fd_blocked(name,fd,size,known?image_fd:-1,known?e.offset:0,known?e.size:0,src_pread,why,sizeof why)){
+     close(fd);if(!fast_pass)fprintf(stderr,"[totk] RomFS overlay: skipping protected NS2 archive %s (%s)\n",name,why);continue;
+    }
+   }
+#endif
+   close(fd);
+   char *copy=strdup(file),*rel=strdup(name);need(copy&&rel,"RomFS overlay path copy");
+   Overlay o={i,size,copy,st.st_dev,st.st_ino,st.st_mtimespec,rel,{0}};memcpy(o.sha,sha,65);
+#if ROMFS_MODS_PROOF_ENABLED
+   if(fast_pass){
+    if(nstaged==staged_cap){staged_cap=staged_cap?staged_cap*2:16;staged=realloc(staged,staged_cap*sizeof(*staged));need(staged!=NULL,"RomFS overlay staging table");}
+    staged[nstaged++]=(StagedOverlay){o,over,build,add};
+    continue;
+   }
+#endif
+   hashed+=(build?0:e.size)+size;
+   if(noverlay==overlay_cap){overlay_cap=overlay_cap?overlay_cap*2:16;overlays=realloc(overlays,overlay_cap*sizeof(*overlays));need(overlays!=NULL,"RomFS overlay table");}
+   if(over!=SIZE_MAX){
+    if(build)fprintf(stderr,"[totk] RomFS overlay: %s (%llu bytes) replaces the build's overlay %s (the mod holds its edit)\n",name,(unsigned long long)size,overlays[over].path);
+    else packs++;
+    free(overlays[over].path);free(overlays[over].name);overlays[over]=o;replaced++;continue;}
+   overlays[noverlay++]=o;
+   if(noverlay-first<=16)fprintf(stderr,"[totk] RomFS overlay: %s (%llu bytes) %s\n",name,(unsigned long long)size,add?"is added":"replaces the original");
+  }
+#if ROMFS_MODS_PROOF_ENABLED
+  if(fast_pass){
+   uint8_t actual_key[32];CC_SHA256_Final(actual_key,&key_ctx);
+   if(all_reg&&mods_image_steady(&img_before,chunks_before)&&!memcmp(actual_key,saved_proof,32)){
+    for(size_t s=0;s<nstaged;s++){
+     StagedOverlay *st_ov=&staged[s];
+     if(st_ov->over!=SIZE_MAX){
+      if(st_ov->build)fprintf(stderr,"[totk] RomFS overlay: %s (%llu bytes) replaces the build's overlay %s (the mod holds its edit)\n",st_ov->o.name,(unsigned long long)st_ov->o.size,overlays[st_ov->over].path);
+      else packs++;
+      free(overlays[st_ov->over].path);free(overlays[st_ov->over].name);overlays[st_ov->over]=st_ov->o;replaced++;continue;}
+     if(noverlay==overlay_cap){overlay_cap=overlay_cap?overlay_cap*2:16;overlays=realloc(overlays,overlay_cap*sizeof(*overlays));need(overlays!=NULL,"RomFS overlay table");}
+     overlays[noverlay++]=st_ov->o;
+     if(noverlay-first<=16)fprintf(stderr,"[totk] RomFS overlay: %s (%llu bytes) %s\n",st_ov->o.name,(unsigned long long)st_ov->o.size,st_ov->add?"is added":"replaces the original");
+    }
+    free(staged);free(mbuf);
+    if(packs)fprintf(stderr,"[totk] RomFS overlay: %zu files from %s replace the texture pack's\n",packs,dir);
+    if(noverlay-first>16)fprintf(stderr,"[totk] RomFS overlay: %zu files from %s (%zu more not listed)\n",noverlay-first+replaced,dir,noverlay-first-16);
+    if(noverlay>first||replaced)fprintf(stderr,"[totk] RomFS overlay: %s checked, %zu files, unchanged since their full SHA-256 check: record reused in %.2f s (TOTK_ROMFS_VERIFY=full hashes again)\n",dir,noverlay-first+replaced,(runtime_now_ns()-t0)/1e9);
+    return;
+   }
+   for(size_t s=0;s<nstaged;s++){free(staged[s].o.path);free(staged[s].o.name);}
+   free(staged);staged=NULL;nstaged=staged_cap=0;
+   fast_pass=0;
+   can_write_proof=mods_key_begin(&key_ctx,pre,mbuf,mlen,&img_before,chunks_before);
+   continue;
   }
 #endif
-  close(fd);
-  if(!trusted)hashed+=(build?0:e.size)+size;
-  if(noverlay==overlay_cap){overlay_cap=overlay_cap?overlay_cap*2:16;overlays=realloc(overlays,overlay_cap*sizeof(*overlays));need(overlays!=NULL,"RomFS overlay table");}
-  char *copy=strdup(file),*rel=strdup(name);need(copy&&rel,"RomFS overlay path copy");Overlay o={i,size,copy,st.st_dev,st.st_ino,st.st_mtimespec,rel,{0}};memcpy(o.sha,sha,65);
-  if(over!=SIZE_MAX){
-   if(build)fprintf(stderr,"[totk] RomFS overlay: %s (%llu bytes) replaces the build's overlay %s (the mod holds its edit)\n",name,(unsigned long long)size,overlays[over].path);
-   else packs++;
-   free(overlays[over].path);free(overlays[over].name);overlays[over]=o;replaced++;continue;}
-  overlays[noverlay++]=o;
-  if(noverlay-first<=16)fprintf(stderr,"[totk] RomFS overlay: %s (%llu bytes) %s\n",name,(unsigned long long)size,add?"is added":"replaces the original");
+  break;
  }
- fclose(m);
+ if(m)fclose(m);
+#if ROMFS_MODS_PROOF_ENABLED
+ free(mbuf);
+#endif
  if(packs)fprintf(stderr,"[totk] RomFS overlay: %zu files from %s replace the texture pack's\n",packs,dir);
  if(noverlay-first>16)fprintf(stderr,"[totk] RomFS overlay: %zu files from %s (%zu more not listed)\n",noverlay-first+replaced,dir,noverlay-first-16);
 #if ROMFS_MODS_PROOF_ENABLED
- if(trusted&&(noverlay>first||replaced)){fprintf(stderr,"[totk] RomFS overlay: %s checked, %zu files, unchanged since their full SHA-256 check: record reused in %.2f s (TOTK_ROMFS_VERIFY=full hashes again)\n",dir,noverlay-first+replaced,(runtime_now_ns()-t0)/1e9);return;}
- if(mkeyok&&(noverlay>first||replaced)){uint8_t again[32];if(mods_key(dir,pre,again)&&!memcmp(again,mkey,32))mods_proof_write(mkey);}   /* only when nothing moved during the hash */
+ if(is_mods_proof&&can_write_proof&&(noverlay>first||replaced)&&mods_image_steady(&img_before,chunks_before)){
+  uint8_t verified_key[32];CC_SHA256_Final(verified_key,&key_ctx);
+  mods_proof_write(verified_key);
+ }
 #endif
  if(noverlay>first||replaced)fprintf(stderr,"[totk] RomFS overlay: %s checked, %zu files, %.1f MB hashed in %.2f s\n",dir,noverlay-first+replaced,hashed/1048576.0,(runtime_now_ns()-t0)/1e9);
 }

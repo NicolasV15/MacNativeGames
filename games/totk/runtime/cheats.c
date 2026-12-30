@@ -474,12 +474,13 @@ static int backup_profile(int k) {
     if (stat(src, &st) != 0) return 1;
     if (snprintf(backup, sizeof backup, "%s-before-cheats", src) >= (int)sizeof backup) return 0;
     if (stat(backup, &st) == 0) return 1;
-    if (runtime_fs_save_busy()) { snprintf(problem[k], PROBLEM, "游戏正在存档，稍等再开"); return 0; }
+    if (runtime_fs_save_busy()) { if (k >= 0) snprintf(problem[k], PROBLEM, "游戏正在存档，稍等再开"); return 0; }
     if (snprintf(tmp, sizeof tmp, "%s.copy-%d", backup, getpid()) >= (int)sizeof tmp) return 0;
     if (copyfile(src, tmp, NULL, COPYFILE_ALL | COPYFILE_RECURSIVE) != 0 || rename(tmp, backup) != 0) {
-        snprintf(problem[k], PROBLEM, "没能先备份存档（%s），没有打开", strerror(errno));
+        if (k >= 0) snprintf(problem[k], PROBLEM, "没能先备份存档（%s），没有打开", strerror(errno));
         return 0;
     }
+    if (k >= 0) problem[k][0] = 0;
     fprintf(stderr, "[cheats] profile copied to %s\n", backup);
     return 1;
 }
@@ -552,10 +553,15 @@ static void run_all(void) {
     runtime_guest_regions(b, s);
     CheatEnv env = {.base = {(uintptr_t)main_base, b[0], b[1], b[2]}, .keys = runtime_input_buttons(),
                     .read = guest_read, .write = guest_write};
-    int changed = 0;
+    int changed = 0, backed_up = 0;
     for (int k = 0; k < ncheat; k++) {
         int st = atomic_load(&state[k]);
         if ((st & (CHEAT_TITLE | CHEAT_REFUSED)) || (!(st & CHEAT_ON) && !cheats[k].master)) continue;
+        /* Cover auto-enabled master cheats and .enabled choices loaded at startup, not only runtime_cheats_set(). */
+        if (!backed_up) {
+            if (!backup_profile(k)) return;
+            backed_up = 1;
+        }
         char err[PROBLEM] = "";
         current = k; refused_now = early_now = 0; env.saved = saved[k];
         int ok = cheat_run(&cheats[k], &env, err, sizeof err);

@@ -294,6 +294,171 @@ int main(int argc, char **argv) {
             self.assertIn('hashed in', err)
             self.assertFalse((proof / '.mods-verified-v1').exists())
 
+    def test_mods_proof_toctou_same_size_swap_falls_back_to_sha_and_rejects(self):
+        """Regression for W3 R1 #2: swapping a same-size overlay file (even with preserved mtime)
+        after mods_proof_read() or before runtime_romfs_open(), or swapping manifest.tsv after fopen(),
+        must NEVER skip SHA-256 verification or write a stale .mods-verified-v1 proof."""
+        toctou_harness = r'''
+#include <CoreFoundation/CoreFoundation.h>
+#include <TargetConditionals.h>
+#undef TARGET_OS_IPHONE
+#define TARGET_OS_IPHONE 1
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int g_swapped_after_proof;
+static void maybe_swap_file(const char *env_src, const char *env_dst, int preserve_mtime) {
+    const char *src = getenv(env_src), *dst = getenv(env_dst);
+    if (!src || !*src || !dst || !*dst) return;
+    struct stat orig_st;
+    int have_st = preserve_mtime && stat(dst, &orig_st) == 0;
+    if (rename(src, dst) != 0) { perror("rename swap"); exit(4); }
+    if (have_st) {
+        struct timespec times[2] = { orig_st.st_atimespec, orig_st.st_mtimespec };
+        utimensat(AT_FDCWD, dst, times, 0);
+    }
+}
+
+static SInt32 shown_notice(CFTimeInterval timeout, CFOptionFlags flags, CFURLRef icon, CFURLRef sound, CFURLRef localization,
+                           CFStringRef header, CFStringRef message, CFStringRef button) __attribute__((unused));
+#define CFUserNotificationDisplayNotice shown_notice
+static int hooked_mods_proof_read(uint8_t out[32]);
+#define mods_proof_read real_mods_proof_read
+#include HANDLE_SOURCE
+#undef mods_proof_read
+#undef CFUserNotificationDisplayNotice
+
+static SInt32 __attribute__((unused)) shown_notice(CFTimeInterval timeout, CFOptionFlags flags, CFURLRef icon, CFURLRef sound, CFURLRef localization,
+                           CFStringRef header, CFStringRef message, CFStringRef button) {
+    (void)timeout; (void)flags; (void)icon; (void)sound; (void)localization; (void)header; (void)message; (void)button;
+    return 0;
+}
+_Noreturn void runtime_fail(const char *message) {
+    printf("ended\t%s\n", message);
+    exit(0);
+}
+int runtime_setting_word(const char *name, char *word, size_t size) { (void)name; (void)word; (void)size; return 0; }
+uint64_t runtime_output_res_extra_bytes(void) { return 0; }
+int runtime_output_res(unsigned *w, unsigned *h) { *w = 1920; *h = 1080; return 0; }
+int runtime_render_res(unsigned *w, unsigned *h) { *w = 0; *h = 0; return 0; }
+
+/* Intercept right after real_mods_proof_read() returns the cached proof: swap the target file with a
+   same-size tampered file (even keeping identical mtime) BEFORE overlay_load opens overlay fds. */
+static int hooked_mods_proof_read(uint8_t out[32]) {
+    int ok = real_mods_proof_read(out);
+    if (ok && !g_swapped_after_proof) {
+        g_swapped_after_proof = 1;
+        maybe_swap_file("TEST_SWAP_SRC", "TEST_SWAP_DST", 1);
+    }
+    return ok;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) return 2;
+    char path[2048];
+    snprintf(path, sizeof path, "%s/runtime-index.bin", argv[1]);
+    int fd = open(path, O_RDONLY);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st)) return 2;
+    index_size = (size_t)st.st_size;
+    index_bytes = malloc(index_size);
+    if (read(fd, index_bytes, index_size) != (ssize_t)index_size) return 2;
+    close(fd);
+    memcpy(&file_count, index_bytes + 8, 8);
+    memcpy(&strings_offset, index_bytes + 16, 8);
+    snprintf(path, sizeof path, "%s/romfs.bin", argv[1]);
+    if ((image_fd = open(path, O_RDONLY)) < 0) return 2;
+    romfs_image_sha256 = "0000000000000000000000000000000000000000000000000000000000000001";
+    overlay_init();
+    if (getenv("TEST_POST_INIT_SWAP_SRC")) {
+        maybe_swap_file("TEST_POST_INIT_SWAP_SRC", "TEST_POST_INIT_SWAP_DST", 1);
+        mount_rom("rom", NULL, 0);
+        uint64_t h = 0;
+        char rompath[512];
+        snprintf(rompath, sizeof rompath, "rom:/%s", argv[2]);
+        (void)runtime_romfs_open(&h, rompath, 1);
+    }
+    uint64_t idx = file_index(argv[2]);
+    uint32_t slot = idx == UINT64_MAX ? 0 : overlay_slot(idx);
+    printf("%s\t%s\n", argv[2], idx == UINT64_MAX ? "missing" : slot ? overlays[slot - 1].path : "original");
+    return 0;
+}
+'''
+        # Wire hook cleanly on overlay_load's call to mods_proof_read:
+        folder = Path(self._tmp.name)
+        patched_romfs = folder / 'romfs_toctou_hooked.c'
+        romfs_text = (RUNTIME / 'romfs.c').read_text(encoding='utf-8')
+        self.assertIn('if(mods_proof_read(saved_proof)&&mods_key_begin(', romfs_text)
+        patched_romfs.write_text(
+            romfs_text.replace('if(mods_proof_read(saved_proof)&&mods_key_begin(',
+                               'if(hooked_mods_proof_read(saved_proof)&&mods_key_begin(', 1),
+            encoding='utf-8',
+        )
+        harness_path = folder / 'toctou_harness.c'
+        harness_path.write_text(toctou_harness, encoding='utf-8')
+        flags = ['-DGAME_TOTK_RT=1', *handles.includes(ROOT / 'games/totk'), f'-I{folder}']
+        prog, problem = handles.build(
+            folder, 'romfs_toctou_ios',
+            [(harness_path, [f'-DHANDLE_SOURCE="{patched_romfs}"']), (folder / 'stubs.c', [])],
+            flags, ['-framework', 'CoreFoundation'],
+        )
+        if not prog:
+            raise AssertionError(f'toctou harness build failed: {problem}')
+
+        orig_a = b'original-a-bytes'
+        mod_a = b'modded-a-payload'
+        tamper_a = b'TAMPER-a-payload'  # exact same 16-byte length!
+        assert len(tamper_a) == len(mod_a)
+        rel = 'Model/Link.bin'
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            romfs = _fake_romfs(root / 'romfs', {rel: orig_a})
+            mods = root / 'mods'
+            proof = root / 'proof'
+            proof.mkdir()
+            _write_overlay(mods, [(rel, mod_a, orig_a)])
+            proof_file = proof / '.mods-verified-v1'
+            base_env = dict(TOTK_ROMFS_PATCHES='0', TOTK_ROMFS_MODS=str(mods), TOTK_ROMFS_PROOF_DIR=str(proof))
+
+            # 1. Cold run establishes valid .mods-verified-v1.
+            r1 = subprocess.run([prog, str(romfs), rel], env=base_env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertIn('hashed in', r1.stderr)
+            saved_proof_bytes = proof_file.read_bytes()
+            self.assertEqual(len(saved_proof_bytes), 32)
+
+            # 2. Mid-flight TOCTOU: swap same-size tampered file (preserving mtime!) right after mods_proof_read().
+            # Must detect fstat(fd) mismatch, fall back to full sha_range, reject, and NOT overwrite proof.
+            swap_src = root / 'tamper.bin'
+            swap_src.write_bytes(tamper_a)
+            env_swap = dict(base_env, TEST_SWAP_SRC=str(swap_src), TEST_SWAP_DST=str(mods / rel))
+            r2 = subprocess.run([prog, str(romfs), rel], env=env_swap, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            out2 = dict(line.split('\t', 1) for line in r2.stdout.splitlines() if '\t' in line)
+            self.assertIn('ended', out2, f'TOCTOU swap was NOT caught! stdout={r2.stdout} stderr={r2.stderr}')
+            self.assertIn('SHA-256', r2.stderr)
+            self.assertNotIn('record reused', r2.stderr)
+            self.assertEqual(proof_file.read_bytes(), saved_proof_bytes, 'proof must not be overwritten on failed swap')
+
+            # 3. Restore valid mod file (re-establish proof), then swap AFTER overlay_init() before runtime_romfs_open():
+            # Overlay carries the verified fd's (dev, ino, size, mtime), so runtime_romfs_open() must reject!
+            _write_overlay(mods, [(rel, mod_a, orig_a)])
+            r3 = subprocess.run([prog, str(romfs), rel], env=base_env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            self.assertIn('hashed in', r3.stderr)
+            swap_post = root / 'tamper_post.bin'
+            swap_post.write_bytes(tamper_a)
+            env_post = dict(base_env, TEST_POST_INIT_SWAP_SRC=str(swap_post), TEST_POST_INIT_SWAP_DST=str(mods / rel))
+            r4 = subprocess.run([prog, str(romfs), rel], env=env_post, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r4.returncode, 0, r4.stderr)
+            out4 = dict(line.split('\t', 1) for line in r4.stdout.splitlines() if '\t' in line)
+            self.assertIn('ended', out4, f'post-init swap was NOT caught! stdout={r4.stdout} stderr={r4.stderr}')
+            self.assertIn('changed while the game ran', out4['ended'])
+
 
 @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('clang'), 'needs macOS clang')
 class UserProfileAndPreflightBehavior(unittest.TestCase):

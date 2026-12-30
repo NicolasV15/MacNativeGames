@@ -490,6 +490,148 @@ int main(int argc, char **argv) {
                     self.assertIn(f'"bid":"{bid}"', run.stdout)
                     self.assertIn('"failures":0}', run.stdout)
 
+    RUN_ALL_BACKUP_HARNESS = r'''
+#include <TargetConditionals.h>
+#undef TARGET_OS_IPHONE
+#define TARGET_OS_IPHONE 1
+#include "cheats.c"
+#include <sys/mman.h>
+
+static uint32_t g_heap[16];
+static int g_save_busy;
+static Module g_main_mod;
+
+const Module *runtime_main_module(void) { return &g_main_mod; }
+void runtime_guest_regions(uint64_t base[3], uint64_t size[3]) {
+    for (int i = 0; i < 3; i++) base[i] = size[i] = 0;
+    base[0] = (uintptr_t)g_heap; size[0] = sizeof g_heap;
+}
+uint64_t mtl_world_frame(void) { return 100; }
+uint64_t dm_nvn_frame_count(void) { return 100; }
+uint64_t runtime_input_buttons(void) { return 0; }
+int runtime_fs_save_busy(void) { return g_save_busy; }
+
+static int checks, failures;
+#define CHECK(cond, ...) do { checks++; if (!(cond)) { failures++; fprintf(stderr, "FAIL: " __VA_ARGS__); fputc('\n', stderr); } } while (0)
+
+enum {
+    DATA_OFF = 0x03000000,
+    IMAGE    = 0x04000000,
+    MAP_SIZE = 0x04004000,
+};
+
+static void write_file(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    if (!f || fwrite(text, 1, strlen(text), f) != strlen(text) || fclose(f)) exit(2);
+}
+
+static int file_exists(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3) return 2;
+    const char *work = argv[1];
+    const char *mode = argv[2]; /* "enabled" or "master" */
+    if (chdir(work) != 0) return 3;
+
+    char docs[1024], save_dir[1100], save_sub[1120], save_file[1150], backup_file[1150];
+    snprintf(docs, sizeof docs, "%s/Documents", work);
+    snprintf(save_dir, sizeof save_dir, "%s/save", docs);
+    snprintf(save_sub, sizeof save_sub, "%s/slot0", save_dir);
+    snprintf(save_file, sizeof save_file, "%s/progress.sav", save_sub);
+    snprintf(backup_file, sizeof backup_file, "%s/save-before-cheats/slot0/progress.sav", docs);
+    mkdir(docs, 0755);
+    mkdir(save_dir, 0755);
+    mkdir(save_sub, 0755);
+    write_file(save_file, "PRE-CHEAT-SAVE");
+    setenv("TOTK_PROFILE_DIR", save_dir, 1);
+
+    uint8_t *mem = mmap(NULL, MAP_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    CHECK(mem != MAP_FAILED, "mmap failed");
+    g_main_mod = (Module){
+        .name = "main", .digest = "0000000000000000000000000000000000000000000000000000000000000000",
+        .file_size = MAP_SIZE, .size = MAP_SIZE,
+        .text_end = 0x02C00000, .ro_off = 0x02C00000, .data_off = DATA_OFF,
+        .patch_off = IMAGE, .key_off = IMAGE, .base = mem,
+    };
+
+    /* Initialize paths and module without spawning cheat_thread so run_all() ticks are 100% deterministic. */
+    CHECK(read_build_id() == 1, "read_build_id");
+    CHECK(find_data_dir() == 1, "find_data_dir");
+    main_base = g_main_mod.base; main_size = g_main_mod.key_off; ro_size = g_main_mod.data_off & ~3ull;
+    started = 1;
+
+    char cdir[1100], ctxt[1100], cenabled[1100];
+    CHECK(runtime_cheats_dir(cdir, sizeof cdir) == 1, "cheats_dir");
+    CHECK(runtime_cheats_path(ctxt, sizeof ctxt, ".txt") == 1, "cheats_path .txt");
+    CHECK(runtime_cheats_path(cenabled, sizeof cenabled, ".enabled") == 1, "cheats_path .enabled");
+    mkdir(cdir, 0755);
+
+    if (!strcmp(mode, "enabled")) {
+        write_file(ctxt,
+            "[Startup Enabled Data]\n"
+            "04000000 03009100 AABBCCDD\n\n");
+        write_file(cenabled, "Startup Enabled Data\n");
+    } else {
+        write_file(ctxt,
+            "{Auto Master Data}\n"
+            "04000000 03009100 55667788\n\n");
+    }
+    CHECK(load_file() == 1, "load_file");
+    CHECK(!file_exists(backup_file), "backup must not exist before run_all");
+
+    /* 1. While save is busy, run_all() MUST NOT execute the cheat or create backup. */
+    g_save_busy = 1;
+    run_all();
+    uint32_t val = 0;
+    memcpy(&val, mem + DATA_OFF + 0x9100, 4);
+    CHECK(val == 0u, "%s: cheat executed while save busy (val=%#x)", mode, val);
+    CHECK(!file_exists(backup_file), "%s: backup created while save busy", mode);
+
+    /* 2. Once save is idle, run_all() creates save-before-cheats FIRST, then executes the cheat. */
+    g_save_busy = 0;
+    run_all();
+    memcpy(&val, mem + DATA_OFF + 0x9100, 4);
+    uint32_t want = !strcmp(mode, "enabled") ? 0xAABBCCDDu : 0x55667788u;
+    CHECK(file_exists(backup_file), "%s: save-before-cheats not created by run_all", mode);
+    CHECK(val == want, "%s: cheat value got %#x want %#x", mode, val, want);
+    FILE *bf = fopen(backup_file, "rb");
+    char bbuf[64] = "";
+    if (bf) { size_t n = fread(bbuf, 1, sizeof bbuf - 1, bf); bbuf[n] = 0; fclose(bf); }
+    CHECK(!strcmp(bbuf, "PRE-CHEAT-SAVE"), "%s: backup content '%s'", mode, bbuf);
+
+    munmap(mem, MAP_SIZE);
+    printf("{\"probe\":\"run-all-backup\",\"mode\":\"%s\",\"checks\":%d,\"failures\":%d}\n", mode, checks, failures);
+    return failures ? 1 : 0;
+}
+'''
+
+    def test_run_all_backs_up_save_before_startup_enabled_and_master_cheats(self):
+        """Regression for W3 R1 #1: backup_profile() must run inside run_all() before executing
+        startup-loaded .enabled choices or auto-enabled {Master} cheats (not only runtime_cheats_set)."""
+        with tempfile.TemporaryDirectory(prefix='ios-cheats-runall-backup-') as tmp:
+            tmp_dir = Path(tmp)
+            harness = tmp_dir / 'run_all_backup_probe.c'
+            harness.write_text(self.RUN_ALL_BACKUP_HARNESS)
+            exe = tmp_dir / 'probe_backup'
+            build = subprocess.run(
+                ['xcrun', 'clang', '-std=c11', '-O1', '-Wall', '-Wextra', '-Werror',
+                 '-Wno-unused-function', '-DGAME_TOTK_RT=1', '-DTOTK_GAME_V143=1',
+                 '-I', str(RUNTIME), str(harness), str(CHEAT_VM_C), '-o', str(exe)],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(build.returncode, 0, f'build failed:\n{build.stdout}{build.stderr}')
+            for mode in ('enabled', 'master'):
+                with self.subTest(mode=mode):
+                    work = tmp_dir / f'work_{mode}'
+                    work.mkdir()
+                    run = subprocess.run([str(exe), str(work), mode], capture_output=True, text=True, timeout=30)
+                    self.assertEqual(run.returncode, 0, f'{mode} run failed:\n{run.stdout}{run.stderr}')
+                    self.assertIn(f'"mode":"{mode}"', run.stdout)
+                    self.assertIn('"failures":0}', run.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()

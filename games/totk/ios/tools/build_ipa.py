@@ -193,6 +193,27 @@ def url_scheme(version):
     mng-oot, mng-dkb, mng-pkp."""
     return 'mng-'+('botw' if version.startswith('botw') else 'totk' if version in ('v0','v121','v143') else version)
 
+def copy_main_build_id(tree, version, dst_game_data):
+    """Copy or extract main.build-id into GameData/game-data/main.build-id so TOTK_GAME_DATA/main.build-id is
+    available to cheats.c on iOS for all versions (including TotK v0 and v121 without a compiled fallback)."""
+    dst = Path(dst_game_data) / 'main.build-id'
+    if dst.is_file():
+        return dst
+    exefs = Path(tree) / f'extracted/{version}/exefs'
+    src = exefs / 'main.build-id'
+    if src.is_file():
+        clone(src, dst)
+        return dst
+    nso = exefs / 'main'
+    if nso.is_file():
+        with nso.open('rb') as f:
+            header = f.read(0x54)
+        if len(header) >= 0x54 and header[:4] == b'NSO0':
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(header[0x40:0x54].hex().upper() + '\n')
+            return dst
+    return None
+
 def main():
     p=argparse.ArgumentParser()
     p.add_argument('--tree',type=Path,required=True);p.add_argument('--out',type=Path,required=True)
@@ -329,6 +350,7 @@ def main():
     copy_tree(app,dest)
     res=dest/'GameData';res.mkdir(exist_ok=True)
     copy_tree(game_data,res/'game-data')   # TOTK_GAME_DATA (Sources/main.m)
+    copy_main_build_id(tree,a.version,res/'game-data')
     romfs=tree/f'extracted/{a.version}/romfs'
     copy_tree(romfs,res/'romfs')
     if a.image_outside:   # the index stays (it changes with the build); the 17 GB image is in Documents/GameData (main.m)
