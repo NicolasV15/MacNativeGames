@@ -54,7 +54,7 @@ class Bw2Patches(unittest.TestCase):
     def run_mode(self, *arguments, cwd=None, **env):
         environment = {k: v for k, v in os.environ.items()
                        if k not in SWITCHES and k not in ('TOTK_REALTIME', 'TOTK_FOV_SCALE', 'TEST_FOV_FILE',
-                                                          'TOTK_SHADOW_RES', 'TEST_SHADOW_FILE')}
+                                                          'TOTK_SHADOW_RES', 'TEST_SHADOW_FILE', 'TOTK_EXPORT_IOS')}
         environment['TOTK_MOUSE_DIRECT'] = '0'   # non-mouse patch fixture; mouse camera is tested in test_bw2_mouse_camera.py
         environment.update(env)
         return subprocess.run([str(self.executable), *arguments], capture_output=True, text=True, env=environment, timeout=60,
@@ -155,10 +155,15 @@ class Bw2Patches(unittest.TestCase):
                 self.assertIn('veneer space in use', result.stdout)
 
     def test_ios_export_keeps_own_heaps_and_bakes_every_patch(self):
-        result = self.run_mode('switch', TOTK_EXPORT_IOS='1', TOTK_REALTIME='0', TOTK_PAD_REPEAT='0', TOTK_OUTPUT_RES='0')
+        result = self.run_mode('switch', TOTK_EXPORT_IOS='1', TOTK_REALTIME='0', TOTK_PAD_REPEAT='0',
+                               TOTK_PHYS_TICK='0', TOTK_OUTPUT_RES='0', TOTK_SHADOW_RES='2048', TOTK_FOV_SCALE='1.4')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('iOS export: the game\'s own heaps', result.stderr)
+        self.assertIn("iOS export: the game's own heaps", result.stderr)
         self.assertIn('heaps: GPU 460 MiB, swapchain 192 MiB, root and memory +0 MiB', result.stderr)
+        self.assertIn('sun shadow map as shipped (iOS:', result.stderr)
+        self.assertIn('field of view x1 ', result.stderr)
+        self.assertIn('Havok deactivation paced at 30 fps console steps', result.stderr)
+        self.assertIn('\n39 words changed\n', result.stdout)
 
 
 if __name__ == '__main__':
