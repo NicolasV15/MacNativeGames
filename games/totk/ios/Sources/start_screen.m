@@ -4,17 +4,11 @@
 #include "ns2_resolution.h"
 #include "picture_settings.h"
 #include "port_features.h"
+#import "preflight_check.h"
 #import "advanced_view.h"
 
 static BOOL zh(void) { return totk_ui_zh(); }   // the language of the host's other text (boot screen, overlays; TOTK_UI_LANG overrides)
 static NSString *T(NSString *z, NSString *e) { return zh() ? z : e; }
-static const uint64_t kLowRamWarnMaxBytes = 4800ULL << 20;   /* 4800 MiB: 4 GB iPhone/iPad tier */
-static BOOL start_is_low_ram_bytes(uint64_t bytes) { return bytes > 0 && bytes <= kLowRamWarnMaxBytes; }
-static BOOL start_is_heavy_picture(const pp_picture *p, pp_game g) {
-    if (!p) return NO;
-    unsigned eff = pp_scene_effective(p, g);
-    return p->mode == PP_DOCKED || eff >= 1920 || (eff >= 1600 && p->taa != 0);
-}
 
 @implementation TOTKStartView {
     void (^_onStart)(void);
@@ -34,6 +28,7 @@ static BOOL start_is_heavy_picture(const pp_picture *p, pp_game g) {
     NSArray<UIView *> *_controls;   // what the controller's focus moves through, top to bottom; the Play button last
     NSInteger _row;          // index into _controls
     NSTimer *_poll;
+    NSInteger _pollPauseCount;
     BOOL _held, _done;       // a controller button or direction held since the last poll
     BOOL _hasPicture;        // the game's Settings pane has Full HD (docked): the picture row is shown
     BOOL _hasScene;          // and a docked scene row: 1080p comes as original and HD
@@ -222,9 +217,30 @@ static BOOL start_is_heavy_picture(const pp_picture *p, pp_game g) {
     return self;
 }
 
+- (void)dealloc { [_poll invalidate]; }
+
 - (void)startPolling {
+    if (_poll || _done || _pollPauseCount > 0 || _advancedView) return;
     __weak TOTKStartView *weak = self;
     _poll = [NSTimer scheduledTimerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *t) { (void)t; [weak pollController]; }];
+}
+
+- (void)pauseControllerPolling {
+    _pollPauseCount++;
+    [_poll invalidate]; _poll = nil;
+    if (_advancedView) [_advancedView pauseControllerPolling];
+}
+
+- (void)resumeControllerPolling {
+    if (_pollPauseCount > 0) _pollPauseCount--;
+    if (_advancedView) {
+        [_advancedView resumeControllerPolling];
+        return;
+    }
+    if (_pollPauseCount == 0 && !_done && !_poll) {
+        _held = YES;
+        [self startPolling];
+    }
 }
 
 /* Whether the app's Settings pane offers a setting: the start screen shows only what the Settings app has. */
@@ -266,8 +282,6 @@ static BOOL start_is_heavy_picture(const pp_picture *p, pp_game g) {
     _ramWarningLabel.textColor = [UIColor colorWithRed:1.0 green:0.86 blue:0.52 alpha:1];
     _ramWarningLabel.numberOfLines = 0;
     _ramWarningLabel.textAlignment = NSTextAlignmentCenter;
-    _ramWarningLabel.text = T(@"提示：当前设备内存约 4 GB，1080p / 1600×900+TAA / 2K 等高画质更容易触发内存压力或闪退；建议优先使用「性能」或 720p（仍可直接开始）。",
-                              @"Tip: This device has ≤4 GB RAM. Heavy presets (1080p / 1600×900+TAA / 2K) may cause memory pressure or crashes; Performance or 720p is recommended (you can still Play).");
     _ramWarningLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [box addSubview:_ramWarningLabel];
     [NSLayoutConstraint activateConstraints:@[
@@ -279,22 +293,31 @@ static BOOL start_is_heavy_picture(const pp_picture *p, pp_game g) {
     return box;
 }
 
-- (BOOL)isCurrentPictureHeavy {
+- (NSString *)lowMemoryWarningMessage {
     if (_hasProfiles) {
-        pp_picture pic = totk_current_picture(NULL, NULL);
-        return start_is_heavy_picture(&pic, PP_THIS_GAME);
+        pp_profile profile = PP_PERFORMANCE;
+        pp_metalfx mfx = PP_MFX_OFF;
+        pp_picture pic = totk_current_picture(&profile, &mfx);
+        return TOTKPreflightLowMemoryWarningForPicture(&pic, profile, mfx, PP_THIS_GAME);
     }
     if (_hasResolution) {
         NSString *res = [NSUserDefaults.standardUserDefaults stringForKey:@"TOTK_OUTPUT_RES"] ?: @"960x540";
         unsigned w = 0, h = 0;
-        return ns2_parse_resolution(res.UTF8String, &w, &h) && w >= 1920;
+        if (!ns2_parse_resolution(res.UTF8String, &w, &h)) return nil;
+        pp_picture pic = {w >= 1920 ? PP_DOCKED : PP_HANDHELD, w >= 1920 ? w : (w < 1280 ? w : 1280), 0, 60, 0, 0, 0};
+        return TOTKPreflightLowMemoryWarningForPicture(&pic, PP_CUSTOM, PP_MFX_OFF, PP_THIS_GAME);
     }
-    return _hasPicture && _picture.selectedSegmentIndex >= 1;
+    if (_hasPicture) {
+        pp_picture pic = {_picture.selectedSegmentIndex >= 1 ? PP_DOCKED : PP_HANDHELD, 0, 0, 60, 0, 0, 0};
+        return TOTKPreflightLowMemoryWarningForPicture(&pic, PP_CUSTOM, PP_MFX_OFF, PP_THIS_GAME);
+    }
+    return nil;
 }
 
 - (void)updateRamWarning {
-    BOOL warn = start_is_low_ram_bytes(NSProcessInfo.processInfo.physicalMemory) && [self isCurrentPictureHeavy];
-    _ramWarningBanner.hidden = !warn;
+    NSString *warn = [self lowMemoryWarningMessage];
+    if (warn.length) _ramWarningLabel.text = warn;
+    _ramWarningBanner.hidden = (warn.length == 0);
 }
 
 #if !SHELL_PORT
@@ -341,6 +364,7 @@ static BOOL start_is_heavy_picture(const pp_picture *p, pp_game g) {
 - (void)metalfxChanged {
     totk_choose_metalfx(_metalfx.selectedSegmentIndex == 0 ? PP_MFX_OFF : _lastMfxOn);
     [_metalfx setTitle:_lastMfxOn == PP_MFX_SCREEN ? T(@"开（到屏幕）", @"On (to the screen)") : T(@"开", @"On") forSegmentAtIndex:1];
+    [self updateRamWarning];
 }
 - (void)openAdvanced {
     if (_advancedView || _done) return;
@@ -354,6 +378,7 @@ static BOOL start_is_heavy_picture(const pp_picture *p, pp_game g) {
     _advancedView = [[TOTKAdvancedView alloc] initWithFrame:self.bounds onBack:^{ [weak closeAdvanced]; }
                                                     onStart:^{ [weak closeAdvanced]; [weak start]; }];
 #endif
+    for (NSInteger i = 0; i < _pollPauseCount; i++) [_advancedView pauseControllerPolling];
     [self addSubview:_advancedView];
 }
 /* Back from Advanced: the profile may now be Custom and MetalFX another value. */
@@ -368,7 +393,7 @@ static BOOL start_is_heavy_picture(const pp_picture *p, pp_game g) {
     _metalfx.selectedSegmentIndex = mfx == PP_MFX_OFF ? 0 : 1;
     [self showProfile];
     _held = YES;   // the button that closed Advanced is still down
-    if (!_done) [self startPolling];
+    if (!_done && _pollPauseCount == 0) [self startPolling];
 }
 - (void)showProfile {
     [self updateRamWarning];
@@ -457,7 +482,11 @@ static BOOL start_is_heavy_picture(const pp_picture *p, pp_game g) {
 
 - (void)resolutionChanged:(UISegmentedControl *)sender {
     if(sender.selectedSegmentIndex!=3) { [self changed]; return; }
+    UIViewController *vc = self.window.rootViewController;
+    if (!vc) return;
     NSUserDefaults *d=NSUserDefaults.standardUserDefaults;
+    __weak TOTKStartView *weak = self;
+    [self pauseControllerPolling];
     UIAlertController *a=[UIAlertController alertControllerWithTitle:T(@"自定义分辨率",@"Custom resolution")
         message:T(@"输入宽x高，例如 960x540 或 1280x720。",@"Enter widthxheight, such as 960x540 or 1280x720.") preferredStyle:UIAlertControllerStyleAlert];
     [a addTextFieldWithConfigurationHandler:^(UITextField *t){
@@ -468,22 +497,28 @@ static BOOL start_is_heavy_picture(const pp_picture *p, pp_game g) {
     [a addAction:[UIAlertAction actionWithTitle:T(@"取消",@"Cancel") style:UIAlertActionStyleCancel handler:^(UIAlertAction *action){
         (void)action;NSString *s=[d stringForKey:@"TOTK_OUTPUT_RES"];
         sender.selectedSegmentIndex=[s isEqualToString:@"960x540"]?0:[s isEqualToString:@"1280x720"]?1:[s isEqualToString:@"1920x1080"]?2:3;
+        [weak resumeControllerPolling];
     }]];
     [a addAction:[UIAlertAction actionWithTitle:T(@"使用",@"Use") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
         (void)action;unsigned w,h;NSString *s=[a.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         if(!ns2_parse_resolution(s.UTF8String,&w,&h)) {
             a.textFields.firstObject.text=@"960x540";
-            sender.selectedSegmentIndex=0;[self changed];
+            sender.selectedSegmentIndex=0;[weak changed];
+            UIViewController *host = weak.window.rootViewController;
+            if (!host) { [weak resumeControllerPolling]; return; }
             UIAlertController *error=[UIAlertController alertControllerWithTitle:T(@"分辨率格式无效",@"Invalid resolution")
                 message:T(@"请输入宽x高，每边 1–16384，例如 1280x720。已恢复 540p。",@"Use widthxheight, each 1–16384, such as 1280x720. Restored 540p.") preferredStyle:UIAlertControllerStyleAlert];
-            [error addAction:[UIAlertAction actionWithTitle:T(@"好",@"OK") style:UIAlertActionStyleDefault handler:nil]];
-            [self.window.rootViewController presentViewController:error animated:YES completion:nil];return;
+            [error addAction:[UIAlertAction actionWithTitle:T(@"好",@"OK") style:UIAlertActionStyleDefault handler:^(UIAlertAction *ok){
+                (void)ok; [weak resumeControllerPolling];
+            }]];
+            [host presentViewController:error animated:YES completion:nil];return;
         }
         [d setObject:[NSString stringWithFormat:@"%ux%u",w,h] forKey:@"TOTK_OUTPUT_RES"];
         sender.selectedSegmentIndex=(w==960&&h==540)?0:(w==1280&&h==720)?1:(w==1920&&h==1080)?2:3;
-        [self updateRamWarning];
+        [weak updateRamWarning];
+        [weak resumeControllerPolling];
     }]];
-    [self.window.rootViewController presentViewController:a animated:YES completion:nil];
+    [vc presentViewController:a animated:YES completion:nil];
 }
 
 - (void)start {
@@ -512,6 +547,10 @@ static BOOL start_is_heavy_picture(const pp_picture *p, pp_game g) {
 }
 
 - (void)pollController {
+    if (_done || _pollPauseCount > 0 || _advancedView || self.window.rootViewController.presentedViewController != nil) {
+        _held = YES;
+        return;
+    }
     GCExtendedGamepad *g = GCController.current.extendedGamepad ?: GCController.controllers.firstObject.extendedGamepad;
     if (!g) return;
     float x = g.leftThumbstick.xAxis.value, y = g.leftThumbstick.yAxis.value;

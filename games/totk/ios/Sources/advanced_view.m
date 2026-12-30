@@ -3,6 +3,7 @@
 #include <TargetConditionals.h>
 #include "picture_settings.h"
 #include "port_features.h"
+#import "preflight_check.h"
 #include "totk_ui_lang.h"
 #include "fps_overlay.h"   /* the overlay modes (shared), as the Mac panel's "性能信息" row */
 #include <stdlib.h>
@@ -15,13 +16,6 @@
 #endif
 
 static NSString *T(NSString *z, NSString *e) { return totk_ui_zh() ? z : e; }
-static const uint64_t kLowRamWarnMaxBytes = 4800ULL << 20;   /* 4800 MiB: 4 GB iPhone/iPad tier */
-static BOOL adv_is_low_ram_bytes(uint64_t bytes) { return bytes > 0 && bytes <= kLowRamWarnMaxBytes; }
-static BOOL adv_is_heavy_picture(const pp_picture *p, pp_game g) {
-    if (!p) return NO;
-    unsigned eff = pp_scene_effective(p, g);
-    return p->mode == PP_DOCKED || eff >= 1920 || (eff >= 1600 && p->taa != 0);
-}
 #if defined(GAME_BOTW190) && !SHELL_PORT
 static NSString *botw190_cheats_format(uint32_t mask) {
     (void)botw190_ios_cheat_sites;   /* table used by game_patches_botw.c */
@@ -119,7 +113,8 @@ static const unsigned SCENE_COUNT = sizeof SCENE_WIDTHS / sizeof *SCENE_WIDTHS;
     NSArray<UIView *> *_controls;   // the controller's focus, top to bottom; Play last
     NSInteger _row;
     NSTimer *_poll;
-    BOOL _held;
+    NSInteger _pollPauseCount;
+    BOOL _held, _finished;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame onBack:(void (^)(void))onBack onStart:(void (^)(void))onStart {
@@ -252,9 +247,29 @@ static const unsigned SCENE_COUNT = sizeof SCENE_WIDTHS / sizeof *SCENE_WIDTHS;
         [stack.widthAnchor constraintEqualToConstant:MIN(560, frame.size.width - 48)]]];
     [self show];
     [self focus];
+    [self startPolling];
+    return self;
+}
+
+- (void)dealloc { [_poll invalidate]; }
+
+- (void)startPolling {
+    if (_poll || _finished || _pollPauseCount > 0) return;
     __weak TOTKAdvancedView *weak = self;
     _poll = [NSTimer scheduledTimerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *t) { (void)t; [weak pollController]; }];
-    return self;
+}
+
+- (void)pauseControllerPolling {
+    _pollPauseCount++;
+    [_poll invalidate]; _poll = nil;
+}
+
+- (void)resumeControllerPolling {
+    if (_pollPauseCount > 0) _pollPauseCount--;
+    if (_pollPauseCount == 0 && !_finished && !_poll) {
+        _held = YES;
+        [self startPolling];
+    }
 }
 
 - (UISegmentedControl *)segments:(NSArray *)items action:(SEL)action {
@@ -281,8 +296,6 @@ static const unsigned SCENE_COUNT = sizeof SCENE_WIDTHS / sizeof *SCENE_WIDTHS;
     _ramWarningLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
     _ramWarningLabel.textColor = [UIColor colorWithRed:1.0 green:0.86 blue:0.52 alpha:1];
     _ramWarningLabel.numberOfLines = 0;
-    _ramWarningLabel.text = T(@"提示：当前设备内存约 4 GB，1080p / 1600×900+TAA / 2K 等高画质更容易触发内存压力或闪退；建议优先使用「性能」或 720p（仍可直接开始）。",
-                              @"Tip: This device has ≤4 GB RAM. Heavy presets (1080p / 1600×900+TAA / 2K) may cause memory pressure or crashes; Performance or 720p is recommended (you can still Play).");
     _ramWarningLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [box addSubview:_ramWarningLabel];
     [NSLayoutConstraint activateConstraints:@[
@@ -293,8 +306,11 @@ static const unsigned SCENE_COUNT = sizeof SCENE_WIDTHS / sizeof *SCENE_WIDTHS;
     return box;
 }
 - (void)updateRamWarning {
-    BOOL warn = adv_is_low_ram_bytes(NSProcessInfo.processInfo.physicalMemory) && adv_is_heavy_picture(&_pic, PP_THIS_GAME);
-    _ramWarningBanner.hidden = !warn;
+    pp_profile profile = PP_CUSTOM;
+    totk_current_picture(&profile, NULL);
+    NSString *warn = TOTKPreflightLowMemoryWarningForPicture(&_pic, profile, _mfx, PP_THIS_GAME);
+    if (warn.length) _ramWarningLabel.text = warn;
+    _ramWarningBanner.hidden = (warn.length == 0);
 }
 #if !SHELL_PORT
 - (void)setOnManageUsers:(void (^)(void))onManageUsers {
@@ -527,7 +543,7 @@ static NSString *metalfx_title(pp_metalfx m) {
 }
 #endif
 
-- (void)finish { [_poll invalidate]; _poll = nil; }
+- (void)finish { _finished = YES; [_poll invalidate]; _poll = nil; }
 - (void)back { [self finish]; void (^go)(void) = _onBack; _onBack = nil; if (go) go(); }
 - (void)play { [self finish]; void (^go)(void) = _onStart; _onStart = nil; if (go) go(); }
 
@@ -573,6 +589,10 @@ static NSString *metalfx_title(pp_metalfx m) {
 }
 
 - (void)pollController {
+    if (_finished || _pollPauseCount > 0 || self.window.rootViewController.presentedViewController != nil) {
+        _held = YES;
+        return;
+    }
     GCExtendedGamepad *g = GCController.current.extendedGamepad ?: GCController.controllers.firstObject.extendedGamepad;
     if (!g) return;
     float x = g.leftThumbstick.xAxis.value, y = g.leftThumbstick.yAxis.value;

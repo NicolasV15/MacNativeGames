@@ -95,10 +95,16 @@ class IosUiAspectCheatsStaticTests(unittest.TestCase):
     def test_4gb_ram_warning_banner_is_non_blocking_on_both_views(self):
         for name, src in (('advanced_view.m', self.adv_m), ('start_screen.m', self.start_m)):
             with self.subTest(file=name):
-                self.assertIn('4800ULL << 20', src)
-                self.assertIn('NSProcessInfo.processInfo.physicalMemory', src)
-                self.assertIn('_ramWarningBanner.hidden = !warn;', src)
+                self.assertIn('#import "preflight_check.h"', src)
+                self.assertIn('TOTKPreflightLowMemoryWarningForPicture(', src)
+                self.assertIn('_ramWarningBanner.hidden = (warn.length == 0);', src)
                 self.assertIn('box.hidden = YES;', src)
+                # No duplicated per-view RAM heuristics
+                self.assertNotIn('4800ULL << 20', src)
+                self.assertNotIn('adv_is_low_ram_bytes', src)
+                self.assertNotIn('start_is_low_ram_bytes', src)
+                self.assertNotIn('adv_is_heavy_picture', src)
+                self.assertNotIn('start_is_heavy_picture', src)
                 # Banner must never be added to controller focus controls or disable Play
                 self.assertNotIn('[controls addObject:_ramWarningBanner]', src)
                 self.assertNotIn('_start.enabled = NO', src)
@@ -110,6 +116,33 @@ class IosUiAspectCheatsStaticTests(unittest.TestCase):
         self.assertLess(show_prof.index('[self updateRamWarning];'), show_prof.index('#if SHELL_PORT'))
         changed_start = _extract_fn(self.start_m, '- (void)changed {')
         self.assertIn('[self updateRamWarning];', changed_start)
+        mfx_start = _extract_fn(self.start_m, '- (void)metalfxChanged {')
+        self.assertIn('[self updateRamWarning];', mfx_start)
+
+    def test_controller_polling_pause_resume_contracts(self):
+        for name, hdr, src in (
+            ('start_screen', self.start_h, self.start_m),
+            ('advanced_view', self.adv_h, self.adv_m),
+        ):
+            with self.subTest(view=name):
+                self.assertIn('- (void)pauseControllerPolling;', hdr)
+                self.assertIn('- (void)resumeControllerPolling;', hdr)
+                pause_fn = _extract_fn(src, '- (void)pauseControllerPolling {')
+                self.assertIn('[_poll invalidate]; _poll = nil;', pause_fn)
+                resume_fn = _extract_fn(src, '- (void)resumeControllerPolling {')
+                self.assertIn('_held = YES;', resume_fn)
+                self.assertIn('[self startPolling];', resume_fn)
+                poll_fn = _extract_fn(src, '- (void)pollController {')
+                self.assertIn('self.window.rootViewController.presentedViewController != nil', poll_fn)
+
+        # TOTKStartView forwards pause/resume to _advancedView and pauses around custom resolution alert
+        pause_start = _extract_fn(self.start_m, '- (void)pauseControllerPolling {')
+        self.assertIn('[_advancedView pauseControllerPolling];', pause_start)
+        resume_start = _extract_fn(self.start_m, '- (void)resumeControllerPolling {')
+        self.assertIn('[_advancedView resumeControllerPolling];', resume_start)
+        res_fn = _extract_fn(self.start_m, '- (void)resolutionChanged:(UISegmentedControl *)sender {')
+        self.assertIn('[self pauseControllerPolling];', res_fn)
+        self.assertIn('[weak resumeControllerPolling];', res_fn)
 
     def test_optional_on_manage_users_hook_preserves_existing_inits_and_oot(self):
         # Existing init signatures preserved verbatim
@@ -212,76 +245,74 @@ int main(void) {{
             self.assertEqual(run.stdout.strip(), 'PASS_CHEATS')
 
     def test_4gb_ram_warning_thresholds_and_presets_probe(self):
-        adv_m = (IOS_SRC / 'advanced_view.m').read_text(encoding='utf-8')
-        start_m = (IOS_SRC / 'start_screen.m').read_text(encoding='utf-8')
-        adv_low = _extract_fn(adv_m, 'static BOOL adv_is_low_ram_bytes(uint64_t bytes) {')
-        adv_heavy = _extract_fn(adv_m, 'static BOOL adv_is_heavy_picture(const pp_picture *p, pp_game g) {')
-        st_low = _extract_fn(start_m, 'static BOOL start_is_low_ram_bytes(uint64_t bytes) {')
-        st_heavy = _extract_fn(start_m, 'static BOOL start_is_heavy_picture(const pp_picture *p, pp_game g) {')
-
-        probe = f'''
+        probe = r'''
 #import <Foundation/Foundation.h>
 #include <assert.h>
 #include <stdio.h>
-#include "picture_profile.h"
+#include <stdlib.h>
+#include "preflight_check.h"
 
-static const uint64_t kLowRamWarnMaxBytes = 4800ULL << 20;
-{adv_low}
-{adv_heavy}
-{st_low}
-{st_heavy}
+int main(void) {
+    @autoreleasepool {
+        const uint64_t ram38 = 3800ULL << 20;
+        const uint64_t ram4 = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+        const uint64_t ram6 = 6ULL * 1024ULL * 1024ULL * 1024ULL;
 
-static void check_heavy(const pp_picture *p, pp_game g, BOOL want) {{
-    assert(adv_is_heavy_picture(p, g) == want);
-    assert(start_is_heavy_picture(p, g) == want);
-}}
+        /* 1. RAM threshold boundaries (<= 4 GiB). */
+        setenv("TOTK_UI_LANG", "en", 1);
+        assert(TOTKPreflightLowMemoryWarningForPictureWithMemory(NULL, PP_QUALITY, PP_MFX_OFF, PP_GAME_TOTK, 0) == nil);
+        assert(TOTKPreflightLowMemoryWarningForPictureWithMemory(NULL, PP_QUALITY, PP_MFX_OFF, PP_GAME_TOTK, ram38) != nil);
+        assert(TOTKPreflightLowMemoryWarningForPictureWithMemory(NULL, PP_QUALITY, PP_MFX_OFF, PP_GAME_TOTK, ram4) != nil);
+        assert(TOTKPreflightLowMemoryWarningForPictureWithMemory(NULL, PP_QUALITY, PP_MFX_OFF, PP_GAME_TOTK, ram4 + 1ULL) == nil);
+        assert(TOTKPreflightLowMemoryWarningForPictureWithMemory(NULL, PP_QUALITY, PP_MFX_SCREEN, PP_GAME_TOTK, ram6) == nil);
 
-int main(void) {{
-    /* 1. RAM threshold boundaries (<= 4800 MiB). */
-    assert(!adv_is_low_ram_bytes(0));
-    assert(!start_is_low_ram_bytes(0));
-    assert(adv_is_low_ram_bytes(3800ULL << 20));
-    assert(start_is_low_ram_bytes(4096ULL << 20));
-    assert(adv_is_low_ram_bytes(4800ULL << 20));
-    assert(start_is_low_ram_bytes(4800ULL << 20));
-    assert(!adv_is_low_ram_bytes((4800ULL << 20) + 1ULL));
-    assert(!start_is_low_ram_bytes(6144ULL << 20));
-    assert(!adv_is_low_ram_bytes(8192ULL << 20));
+        /* 2. Built-in profiles across TotK, BotW, TK2, BW2, and SHELL_PORT games. */
+        const pp_game games[] = {PP_GAME_TOTK, PP_GAME_BOTW, PP_GAME_TK2, PP_GAME_BW2, PP_GAME_ACNH, PP_GAME_ODYSSEY};
+        for (size_t i = 0; i < sizeof games / sizeof *games; i++) {
+            pp_picture q, perf, eco;
+            assert(pp_profile_picture_for(PP_QUALITY, games[i], &q));
+            assert(pp_profile_picture_for(PP_PERFORMANCE, games[i], &perf));
+            assert(pp_profile_picture_for(PP_ECONOMY, games[i], &eco));
 
-    /* 2. Built-in profiles across TotK, BotW, TK2, BW2. */
-    const pp_game games[] = {{PP_GAME_TOTK, PP_GAME_BOTW, PP_GAME_TK2, PP_GAME_BW2}};
-    for (size_t i = 0; i < sizeof games / sizeof *games; i++) {{
-        pp_picture q, perf, eco;
-        assert(pp_profile_picture_for(PP_QUALITY, games[i], &q));
-        assert(pp_profile_picture_for(PP_PERFORMANCE, games[i], &perf));
-        assert(pp_profile_picture_for(PP_ECONOMY, games[i], &eco));
-        check_heavy(&q, games[i], YES);
-        check_heavy(&perf, games[i], NO);
-        check_heavy(&eco, games[i], NO);
-    }}
+            /* Quality is always heavy; Performance/Economy with Off or Scene MetalFX are light. */
+            assert(TOTKPreflightIsHeavyPicture(&q, PP_QUALITY, PP_MFX_OFF, games[i]) == YES);
+            assert(TOTKPreflightLowMemoryWarningForPictureWithMemory(&q, PP_QUALITY, PP_MFX_OFF, games[i], ram4) != nil);
+            assert(TOTKPreflightIsHeavyPicture(&perf, PP_PERFORMANCE, PP_MFX_OFF, games[i]) == NO);
+            assert(TOTKPreflightLowMemoryWarningForPictureWithMemory(&perf, PP_PERFORMANCE, PP_MFX_OFF, games[i], ram4) == nil);
+            assert(TOTKPreflightIsHeavyPicture(&perf, PP_PERFORMANCE, PP_MFX_SCENE, games[i]) == NO);
+            assert(TOTKPreflightIsHeavyPicture(&eco, PP_ECONOMY, PP_MFX_OFF, games[i]) == NO);
 
-    /* 3. Custom combinations: 1080p docked, 1600+TAA, NS2 2K, light handheld. */
-    pp_picture hh_1600_taa = {{PP_HANDHELD, 1600, 1, 30, 0, 0, 0}};
-    pp_picture hh_1600_no_taa = {{PP_HANDHELD, 1600, 0, 60, 0, 0, 0}};
-    pp_picture hh_720_taa = {{PP_HANDHELD, 1280, 1, 30, 0, 0, 0}};
-    pp_picture docked_1080 = {{PP_DOCKED, 1920, 0, 30, 0, 0, 0}};
-    pp_picture ns2_2k = {{PP_DOCKED, 2560, 0, 60, 0, 0, 0}};
-    pp_picture ns2_hh_1080 = {{PP_HANDHELD, 1920, 0, 60, 0, 0, 0}};
-    pp_picture ns2_hh_720 = {{PP_HANDHELD, 1280, 0, 60, 0, 0, 0}};
+            /* 4 GiB Performance + Screen MetalFX (PP_MFX_SCREEN) MUST warn. */
+            assert(TOTKPreflightIsHeavyPicture(&perf, PP_PERFORMANCE, PP_MFX_SCREEN, games[i]) == YES);
+            assert(TOTKPreflightLowMemoryWarningForPictureWithMemory(&perf, PP_PERFORMANCE, PP_MFX_SCREEN, games[i], ram4) != nil);
+            assert(TOTKPreflightLowMemoryWarningForPictureWithMemory(NULL, PP_PERFORMANCE, PP_MFX_SCREEN, games[i], ram4) != nil);
+            assert(TOTKPreflightLowMemoryWarningForPictureWithMemory(&perf, PP_PERFORMANCE, PP_MFX_SCREEN, games[i], ram6) == nil);
+        }
 
-    check_heavy(&hh_1600_taa, PP_GAME_TOTK, YES);
-    check_heavy(&hh_1600_no_taa, PP_GAME_TOTK, NO);
-    check_heavy(&hh_720_taa, PP_GAME_TOTK, NO);
-    check_heavy(&hh_720_taa, PP_GAME_BOTW, NO);
-    check_heavy(&docked_1080, PP_GAME_BOTW, YES);
-    check_heavy(&ns2_2k, PP_GAME_TK2, YES);
-    check_heavy(&ns2_2k, PP_GAME_BW2, YES);
-    check_heavy(&ns2_hh_1080, PP_GAME_TK2, YES);
-    check_heavy(&ns2_hh_720, PP_GAME_TK2, NO);
+        /* 3. Custom combinations: docked, >=1600, TAA, MetalFX interp, NS2 2K, light handheld. */
+        pp_picture hh_1600_taa    = {PP_HANDHELD, 1600, 1, 30, 0, 0, 0};
+        pp_picture hh_1600_no_taa = {PP_HANDHELD, 1600, 0, 60, 0, 0, 0};
+        pp_picture hh_720_taa     = {PP_HANDHELD, 1280, 1, 30, 0, 0, 0};
+        pp_picture hh_720_interp  = {PP_HANDHELD, 1280, 0, 40, 0, 0, 40};
+        pp_picture docked_1080    = {PP_DOCKED,   1920, 0, 30, 0, 0, 0};
+        pp_picture ns2_2k         = {PP_DOCKED,   2560, 0, 60, 0, 0, 0};
+        pp_picture ns2_hh_1080    = {PP_HANDHELD, 1920, 0, 60, 0, 0, 0};
+        pp_picture ns2_hh_720     = {PP_HANDHELD, 1280, 0, 60, 0, 0, 0};
 
-    printf("PASS_RAM\\n");
+        assert(TOTKPreflightIsHeavyPicture(&hh_1600_taa,    PP_CUSTOM, PP_MFX_OFF, PP_GAME_TOTK) == YES);
+        assert(TOTKPreflightIsHeavyPicture(&hh_1600_no_taa, PP_CUSTOM, PP_MFX_OFF, PP_GAME_TOTK) == YES);
+        assert(TOTKPreflightIsHeavyPicture(&hh_720_taa,     PP_CUSTOM, PP_MFX_OFF, PP_GAME_TOTK) == YES);
+        assert(TOTKPreflightIsHeavyPicture(&hh_720_interp,  PP_CUSTOM, PP_MFX_OFF, PP_GAME_TOTK) == YES);
+        assert(TOTKPreflightIsHeavyPicture(&docked_1080,    PP_CUSTOM, PP_MFX_OFF, PP_GAME_BOTW) == YES);
+        assert(TOTKPreflightIsHeavyPicture(&ns2_2k,         PP_CUSTOM, PP_MFX_OFF, PP_GAME_TK2)  == YES);
+        assert(TOTKPreflightIsHeavyPicture(&ns2_hh_1080,    PP_CUSTOM, PP_MFX_OFF, PP_GAME_TK2)  == YES);
+        assert(TOTKPreflightIsHeavyPicture(&ns2_hh_720,     PP_CUSTOM, PP_MFX_OFF, PP_GAME_TK2)  == NO);
+        assert(TOTKPreflightIsHeavyPicture(&ns2_hh_720,     PP_CUSTOM, PP_MFX_SCREEN, PP_GAME_TK2) == YES);
+
+        printf("PASS_RAM\n");
+    }
     return 0;
-}}
+}
 '''
         with tempfile.TemporaryDirectory(prefix='ios-ram-probe-') as tmp:
             src = Path(tmp) / 'probe.m'
@@ -289,14 +320,131 @@ int main(void) {{
             src.write_text(probe, encoding='utf-8')
             build = subprocess.run(
                 ['xcrun', 'clang', '-fobjc-arc', '-Wall', '-Wextra', '-Werror',
-                 '-I', str(IOS_SRC), '-framework', 'Foundation',
-                 str(src), str(IOS_SRC / 'picture_profile.c'), '-o', str(exe)],
+                 '-I', str(IOS_SRC), '-I', str(TOTK / 'runtime'),
+                 '-I', str(TOTK / 'third_party/d2r_gfx/gfx/nvn/include'),
+                 '-framework', 'Foundation',
+                 str(src), str(IOS_SRC / 'preflight_check.m'), str(IOS_SRC / 'picture_profile.c'), '-o', str(exe)],
                 capture_output=True, text=True, timeout=60,
             )
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
             run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertEqual(run.stdout.strip(), 'PASS_RAM')
+
+    def test_controller_polling_pause_and_resume_catalyst_probe(self):
+        mac_sdk_r = subprocess.run(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], capture_output=True, text=True)
+        if mac_sdk_r.returncode != 0 or not mac_sdk_r.stdout.strip():
+            self.skipTest('macosx SDK required for Catalyst UIKit probe')
+        mac_sdk = mac_sdk_r.stdout.strip()
+        probe = r'''
+#import <UIKit/UIKit.h>
+#import "start_screen.h"
+#import "advanced_view.h"
+#include <assert.h>
+#include <stdio.h>
+
+int front_host_screen_max_hz(void) { return 60; }
+int fps_overlay_hud_mode(void) { return 0; }
+void fps_overlay_set_hud_mode(int mode) { (void)mode; }
+
+int main(void) {
+    @autoreleasepool {
+        /* 1. TOTKStartView pauses and resumes its 60 Hz polling timer cleanly (nested + held guard). */
+        __block int started = 0;
+        TOTKStartView *sv = [[TOTKStartView alloc] initWithFrame:CGRectMake(0, 0, 800, 400)
+                                                         onStart:^{ started++; }];
+        assert([sv valueForKey:@"_poll"] != nil);
+
+        [sv pauseControllerPolling];
+        assert([sv valueForKey:@"_poll"] == nil);
+
+        /* Nested pause requires matching resumes before restarting. */
+        [sv pauseControllerPolling];
+        [sv resumeControllerPolling];
+        assert([sv valueForKey:@"_poll"] == nil);
+
+        [sv resumeControllerPolling];
+        assert([sv valueForKey:@"_poll"] != nil);
+        assert([[sv valueForKey:@"_held"] boolValue] == YES);
+
+        /* 2. TOTKStartView forwards pause/resume to open TOTKAdvancedView without restarting its own timer. */
+        [sv performSelector:@selector(openAdvanced)];
+        TOTKAdvancedView *adv = [sv valueForKey:@"_advancedView"];
+        assert(adv != nil);
+        assert([sv valueForKey:@"_poll"] == nil);
+        assert([adv valueForKey:@"_poll"] != nil);
+
+        [sv pauseControllerPolling];
+        assert([sv valueForKey:@"_poll"] == nil);
+        assert([adv valueForKey:@"_poll"] == nil);
+
+        [sv resumeControllerPolling];
+        assert([sv valueForKey:@"_poll"] == nil);
+        assert([adv valueForKey:@"_poll"] != nil);
+        assert([[adv valueForKey:@"_held"] boolValue] == YES);
+
+        /* Closing Advanced while paused must NOT restart TOTKStartView's timer until resumed. */
+        [sv pauseControllerPolling];
+        [sv performSelector:@selector(closeAdvanced)];
+        assert([sv valueForKey:@"_advancedView"] == nil);
+        assert([sv valueForKey:@"_poll"] == nil);
+        [sv resumeControllerPolling];
+        assert([sv valueForKey:@"_poll"] != nil);
+
+        /* 3. Standalone TOTKAdvancedView pause/resume and no-restart after finish. */
+        __block int backCount = 0;
+        TOTKAdvancedView *av2 = [[TOTKAdvancedView alloc] initWithFrame:CGRectMake(0, 0, 800, 400)
+                                                                 onBack:^{ backCount++; }
+                                                                onStart:^{ started++; }];
+        assert([av2 valueForKey:@"_poll"] != nil);
+        [av2 pauseControllerPolling];
+        assert([av2 valueForKey:@"_poll"] == nil);
+        [av2 resumeControllerPolling];
+        assert([av2 valueForKey:@"_poll"] != nil);
+        assert([[av2 valueForKey:@"_held"] boolValue] == YES);
+
+        [av2 pauseControllerPolling];
+        [av2 performSelector:@selector(back)];
+        assert(backCount == 1);
+        [av2 resumeControllerPolling];
+        assert([av2 valueForKey:@"_poll"] == nil);
+
+        /* Clean up start view timer. */
+        [sv pauseControllerPolling];
+        assert(started == 0);
+        printf("PASS_POLL_PAUSE\n");
+    }
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory(prefix='ios-poll-pause-') as tmp:
+            src = Path(tmp) / 'probe.m'
+            exe = Path(tmp) / 'probe'
+            src.write_text(probe, encoding='utf-8')
+            cmd = [
+                'xcrun', '--sdk', 'macosx', 'clang',
+                '-target', 'arm64-apple-ios17.0-macabi',
+                '-isysroot', mac_sdk,
+                '-iframework', f'{mac_sdk}/System/iOSSupport/System/Library/Frameworks',
+                '-fobjc-arc', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations',
+                '-I', str(IOS_SRC), '-I', str(TOTK / 'runtime'),
+                '-I', str(TOTK / 'third_party/d2r_gfx/gfx/nvn'),
+                '-I', str(TOTK / 'third_party/d2r_gfx/gfx/nvn/include'),
+                str(src),
+                str(IOS_SRC / 'start_screen.m'),
+                str(IOS_SRC / 'advanced_view.m'),
+                str(IOS_SRC / 'preflight_check.m'),
+                str(IOS_SRC / 'picture_settings.m'),
+                str(IOS_SRC / 'picture_profile.c'),
+                '-framework', 'UIKit', '-framework', 'Foundation', '-framework', 'GameController',
+                '-framework', 'QuartzCore', '-framework', 'CoreGraphics', '-framework', 'Metal', '-framework', 'MetalFX',
+                '-o', str(exe),
+            ]
+            build = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertEqual(run.stdout.strip(), 'PASS_POLL_PAUSE')
 
 
 class IosUiAspectCheatsIphoneOsCompileTests(unittest.TestCase):

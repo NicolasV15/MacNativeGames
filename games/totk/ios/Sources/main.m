@@ -449,13 +449,50 @@ static const int kQuickHudModes[] = {HUD_MODE_OFF, HUD_MODE_BARE, HUD_MODE_MINIM
 
 #if !SHELL_PORT
 @interface TOTKUserProfileViewController : UIViewController
+@property(nonatomic,copy) void (^onDismiss)(void);
+- (void)beginGamepadInputCapture;
 @end
-@implementation TOTKUserProfileViewController
+@implementation TOTKUserProfileViewController {
+    TOTKUserProfileView *_profileView;
+    BOOL _wantsGamepadCapture;
+    BOOL _dismissNotified;
+}
 - (void)loadView {
     __weak TOTKUserProfileViewController *weakSelf = self;
-    self.view = [[TOTKUserProfileView alloc] initWithFrame:CGRectZero onBack:^{
-        [weakSelf dismissViewControllerAnimated:YES completion:nil];
+    _profileView = [[TOTKUserProfileView alloc] initWithFrame:CGRectZero onBack:^{
+        TOTKUserProfileViewController *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf dismissViewControllerAnimated:YES completion:^{
+            [strongSelf notifyDismissIfNeeded];
+        }];
     }];
+    if (_wantsGamepadCapture) [_profileView beginGamepadInputCapture];
+    self.view = _profileView;
+}
+- (void)beginGamepadInputCapture {
+    _wantsGamepadCapture = YES;
+    [_profileView beginGamepadInputCapture];
+}
+- (void)notifyDismissIfNeeded {
+    if (_dismissNotified) return;
+    _dismissNotified = YES;
+    [_profileView endGamepadInputCapture];
+    void (^cb)(void) = self.onDismiss;
+    self.onDismiss = nil;
+    if (cb) cb();
+}
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    if (self.isBeingDismissed || self.presentingViewController == nil) {
+        [self notifyDismissIfNeeded];
+    }
+}
+- (void)dealloc {
+    if (!_dismissNotified) {
+        _dismissNotified = YES;
+        if (_profileView) [_profileView endGamepadInputCapture];
+        else if (_wantsGamepadCapture) runtime_gamepad_text_capture(0);
+    }
 }
 - (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
 - (BOOL)prefersStatusBarHidden { return YES; }
@@ -473,6 +510,7 @@ static const int kQuickHudModes[] = {HUD_MODE_OFF, HUD_MODE_BARE, HUD_MODE_MINIM
 - (void)startGamepadNav;
 - (void)stopGamepadNav;
 - (void)stopTimer;
+- (void)stopTimerKeepingGamepadCapture;
 @end
 
 @implementation TOTKQuickDrawerView {
@@ -962,8 +1000,12 @@ static const int kQuickHudModes[] = {HUD_MODE_OFF, HUD_MODE_BARE, HUD_MODE_MINIM
 
 - (void)manageUsersTapped {
     void (^cb)(void) = self.onManageUsers;
+    if (cb) {
+        /* Hand off active gamepad input capture without releasing it during drawer dismiss. */
+        cb();
+        return;
+    }
     [self dismissTapped];
-    if (cb) cb();
 }
 
 - (void)screenshotTapped {
@@ -1016,6 +1058,7 @@ static const int kQuickHudModes[] = {HUD_MODE_OFF, HUD_MODE_BARE, HUD_MODE_MINIM
 }
 
 - (void)stopTimer { [_timer invalidate]; _timer = nil; [self stopGamepadNav]; }
+- (void)stopTimerKeepingGamepadCapture { [_timer invalidate]; _timer = nil; [_gamepadNav stopKeepingInputCapture]; }
 - (void)dismissTapped { [self stopTimer]; if (self.onDismiss) self.onDismiss(); }
 - (void)dealloc { [_timer invalidate]; [_gamepadNav stop]; }
 @end
@@ -1045,11 +1088,16 @@ static void apply_display_settings(void);   // below, next to the pane helpers i
 @interface TOTKGameController : UIViewController <UIDocumentPickerDelegate>
 @property(nonatomic,strong) TOTKMetalView *gameView;
 @property(nonatomic,strong) TOTKQuickDrawerView *quickDrawer;
+@property(nonatomic,weak) TOTKStartView *startView;
 @property(nonatomic,copy) void (^afterCloudPick)(void);   // the rest of the start, when the picker was opened before it
 - (void)pickCloudFolderThen:(void (^)(void))then;
 - (void)toggleQuickSettings;
 @end
-@implementation TOTKGameController
+@implementation TOTKGameController {
+#if !SHELL_PORT
+    BOOL _handoffGamepadCaptureToUsers;
+#endif
+}
 - (void)viewDidLoad {
     [super viewDidLoad];
     g_game_controller = self;
@@ -1086,7 +1134,20 @@ static void apply_display_settings(void);   // below, next to the pane helpers i
 #if !SHELL_PORT
     drawer.onManageUsers = ^{
         TOTKGameController *strongSelf = weakSelf;
-        if (strongSelf) [strongSelf presentUserProfiles];
+        if (!strongSelf) return;
+        BOOL canPresent = (strongSelf.presentedViewController == nil);
+        if (strongSelf.quickDrawer) {
+            TOTKQuickDrawerView *d = strongSelf.quickDrawer;
+            strongSelf.quickDrawer = nil;
+            if (canPresent) [d stopTimerKeepingGamepadCapture];
+            else [d stopTimer];
+            [UIView animateWithDuration:0.18 animations:^{ d.alpha = 0; } completion:^(BOOL finished) {
+                (void)finished; [d removeFromSuperview];
+            }];
+        }
+        if (!canPresent) return;
+        strongSelf->_handoffGamepadCaptureToUsers = YES;
+        [strongSelf presentUserProfiles];
     };
 #endif
     self.quickDrawer = drawer;
@@ -1096,8 +1157,19 @@ static void apply_display_settings(void);   // below, next to the pane helpers i
 }
 #if !SHELL_PORT
 - (void)presentUserProfiles {
-    if (self.presentedViewController) return;
+    BOOL captureGamepad = _handoffGamepadCaptureToUsers;
+    _handoffGamepadCaptureToUsers = NO;
+    if (self.presentedViewController) {
+        if (captureGamepad) runtime_gamepad_text_capture(0);
+        return;
+    }
+    [self.startView pauseControllerPolling];
     TOTKUserProfileViewController *vc = [TOTKUserProfileViewController new];
+    if (captureGamepad) [vc beginGamepadInputCapture];
+    __weak TOTKGameController *weakSelf = self;
+    vc.onDismiss = ^{
+        [weakSelf.startView resumeControllerPolling];
+    };
     vc.modalPresentationStyle = UIModalPresentationFullScreen;
     [self presentViewController:vc animated:YES completion:nil];
 }
@@ -1280,6 +1352,7 @@ __attribute__((unused)) static void contrib_settings_sync(NSString *contrib) {
     if (screen && !strcmp(screen, "0")) start();
     else {
         TOTKStartView *startView = [[TOTKStartView alloc] initWithFrame:self.view.bounds onStart:start];
+        self.startView = startView;
 #if !SHELL_PORT
         startView.onManageUsers = ^{ [weak presentUserProfiles]; };
 #endif

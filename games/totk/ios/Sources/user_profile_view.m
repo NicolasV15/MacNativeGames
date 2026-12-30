@@ -1,10 +1,24 @@
 #import "user_profile_view.h"
 #include "port_features.h"
 #include "totk_ui_lang.h"
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #if !SHELL_PORT
 #include "users.h"
+#endif
+
+/* Weak fallbacks so SHELL_PORT targets and standalone Foundation probes link with zero undefined
+   symbols while Zelda builds override strongly from runtime/fs_host.c and runtime/gamepad.m. */
+int runtime_fs_save_busy(void);
+__attribute__((weak)) int runtime_fs_save_busy(void) { return 0; }
+uint64_t runtime_fs_save_generation(void);
+__attribute__((weak)) uint64_t runtime_fs_save_generation(void) { return 0; }
+#if TARGET_OS_IPHONE
+void runtime_gamepad_text_capture(int on);
+__attribute__((weak)) void runtime_gamepad_text_capture(int on) { (void)on; }
 #endif
 
 static NSString *U(NSString *zh, NSString *en) { return totk_ui_zh() ? zh : en; }
@@ -81,7 +95,90 @@ static NSError *save_export_error(NSInteger code, NSString *zh, NSString *en) {
                            userInfo:@{NSLocalizedDescriptionKey: U(zh, en)}];
 }
 
+static const uint32_t kSaveExportDefaultWaitMs = 2500u;
+static const int kSaveExportMaxSnapshotAttempts = 3;
+
+static BOOL save_export_wait_quiescent(uint32_t maxWaitMs, uint32_t *waitedMsOut) {
+    uint32_t waited = 0;
+    if (!runtime_fs_save_busy()) {
+        if (waitedMsOut) *waitedMsOut = 0;
+        return YES;
+    }
+    const uint32_t stepMs = 25u;
+    while (waited < maxWaitMs) {
+        uint32_t remain = maxWaitMs - waited;
+        uint32_t chunk = remain < stepMs ? remain : stepMs;
+        usleep((useconds_t)chunk * 1000u);
+        waited += chunk;
+        if (!runtime_fs_save_busy()) {
+            if (waitedMsOut) *waitedMsOut = waited;
+            return YES;
+        }
+    }
+    if (waitedMsOut) *waitedMsOut = waited;
+    return !runtime_fs_save_busy();
+}
+
+/* Lightweight stat manifest of regular save files (excluding volatile temp/cache subtrees) so concurrent
+   in-place writes are detected even on targets without runtime_fs_save_generation(). */
+static NSDictionary<NSString *, NSString *> *save_export_tree_manifest(NSURL *rootURL) {
+    NSMutableDictionary<NSString *, NSString *> *manifest = [NSMutableDictionary dictionary];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *rootPath = rootURL.path;
+    NSDirectoryEnumerator<NSString *> *en = [fm enumeratorAtPath:rootPath];
+    for (NSString *rel in en) {
+        if ([rel isEqualToString:@"temp"] || [rel isEqualToString:@"cache"]) {
+            [en skipDescendants];
+            continue;
+        }
+        NSString *full = [rootPath stringByAppendingPathComponent:rel];
+        struct stat st;
+        if (lstat(full.fileSystemRepresentation, &st) != 0) continue;
+        if (!S_ISREG(st.st_mode)) continue;
+        manifest[rel] = [NSString stringWithFormat:@"%llu:%lld:%ld:%ld",
+                         (unsigned long long)st.st_ino,
+                         (long long)st.st_size,
+                         (long)st.st_mtimespec.tv_sec,
+                         (long)st.st_mtimespec.tv_nsec];
+    }
+    return manifest;
+}
+
+/* Copies committed save contents from `saveDirURL` into `stagedSaveDir`, skipping volatile `temp` and `cache`
+   top-level directories that fs_host.c does not treat as save data. */
+static BOOL save_export_stage_directory(NSFileManager *fm, NSURL *saveDirURL, NSURL *stagedSaveDir, NSError **errorOut) {
+    if (![fm createDirectoryAtURL:stagedSaveDir withIntermediateDirectories:YES attributes:nil error:errorOut]) {
+        return NO;
+    }
+    NSArray<NSURL *> *entries = [fm contentsOfDirectoryAtURL:saveDirURL
+                                  includingPropertiesForKeys:@[NSURLIsDirectoryKey]
+                                                     options:0
+                                                       error:errorOut];
+    if (!entries) return NO;
+    for (NSURL *item in entries) {
+        NSString *name = item.lastPathComponent;
+        NSNumber *isDir = nil;
+        [item getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
+        if (isDir.boolValue && ([name isEqualToString:@"temp"] || [name isEqualToString:@"cache"])) {
+            continue;
+        }
+        NSURL *dst = [stagedSaveDir URLByAppendingPathComponent:name];
+        if (![fm copyItemAtURL:item toURL:dst error:errorOut]) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
 NSURL *TOTKSaveExportCreateZip(NSURL *saveDirURL, NSURL *destinationDirURL, NSDate *timestamp, NSError **errorOut) {
+    return TOTKSaveExportCreateZipWithTimeout(saveDirURL, destinationDirURL, timestamp, kSaveExportDefaultWaitMs, errorOut);
+}
+
+NSURL *TOTKSaveExportCreateZipWithTimeout(NSURL *saveDirURL,
+                                          NSURL *destinationDirURL,
+                                          NSDate *timestamp,
+                                          uint32_t maxWaitMs,
+                                          NSError **errorOut) {
     if (errorOut) *errorOut = nil;
     if (!saveDirURL || !saveDirURL.isFileURL) {
         if (errorOut) *errorOut = save_export_error(1, @"存档目录路径无效。", @"Invalid save directory path.");
@@ -99,12 +196,75 @@ NSURL *TOTKSaveExportCreateZip(NSURL *saveDirURL, NSURL *destinationDirURL, NSDa
         if (errorOut) *errorOut = dirErr ?: save_export_error(3, @"无法创建临时导出目录。", @"Could not create temporary export folder.");
         return nil;
     }
+
+    /* Take a consistent committed-save snapshot in a private staging folder before zipping so concurrent
+       game pwrite() calls to Documents/save can never produce a torn or half-written ZIP archive. */
+    NSURL *stageRoot = [fm.temporaryDirectory URLByAppendingPathComponent:
+                        [NSString stringWithFormat:@"totk-save-stage-%@", NSUUID.UUID.UUIDString]
+                                                              isDirectory:YES];
+    NSString *folderName = saveDirURL.lastPathComponent.length ? saveDirURL.lastPathComponent : @"save";
+    NSURL *stagedSaveDir = [stageRoot URLByAppendingPathComponent:folderName isDirectory:YES];
+
+    BOOL snapshotReady = NO;
+    BOOL sawBusyOrRace = NO;
+    NSError *stageErr = nil;
+    uint32_t remainingWaitMs = maxWaitMs;
+
+    for (int attempt = 0; attempt < kSaveExportMaxSnapshotAttempts; attempt++) {
+        uint32_t waited = 0;
+        if (!save_export_wait_quiescent(remainingWaitMs, &waited)) {
+            sawBusyOrRace = YES;
+            break;
+        }
+        remainingWaitMs = waited >= remainingWaitMs ? 0u : (remainingWaitMs - waited);
+
+        uint64_t genBefore = runtime_fs_save_generation();
+        NSDictionary<NSString *, NSString *> *manifestBefore = save_export_tree_manifest(saveDirURL);
+        if (runtime_fs_save_busy() || runtime_fs_save_generation() != genBefore) {
+            sawBusyOrRace = YES;
+            continue;
+        }
+
+        [fm removeItemAtURL:stageRoot error:nil];
+        NSError *copyStageErr = nil;
+        BOOL staged = save_export_stage_directory(fm, saveDirURL, stagedSaveDir, &copyStageErr);
+        BOOL busyAfter = runtime_fs_save_busy();
+        uint64_t genAfter = runtime_fs_save_generation();
+        NSDictionary<NSString *, NSString *> *manifestAfter = staged ? save_export_tree_manifest(saveDirURL) : nil;
+
+        if (staged && !busyAfter && genAfter == genBefore && [manifestBefore isEqualToDictionary:manifestAfter]) {
+            snapshotReady = YES;
+            break;
+        }
+        [fm removeItemAtURL:stageRoot error:nil];
+        if (busyAfter || genAfter != genBefore || (staged && ![manifestBefore isEqualToDictionary:manifestAfter])) {
+            sawBusyOrRace = YES;
+            continue;
+        }
+        stageErr = copyStageErr;
+        break;
+    }
+
+    if (!snapshotReady) {
+        [fm removeItemAtURL:stageRoot error:nil];
+        if (errorOut) {
+            if (sawBusyOrRace) {
+                *errorOut = save_export_error(5,
+                                              @"游戏正在写入存档，请稍后再试导出。",
+                                              @"The game is currently saving. Please wait a moment and try exporting again.");
+            } else {
+                *errorOut = stageErr ?: save_export_error(4, @"打包存档 ZIP 失败。", @"Failed to package save ZIP.");
+            }
+        }
+        return nil;
+    }
+
     NSURL *destURL = [destDir URLByAppendingPathComponent:TOTKSaveExportZipFilename(timestamp)];
     NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
     NSError *coordErr = nil;
     __block NSURL *stagedURL = nil;
     __block NSError *copyErr = nil;
-    [coordinator coordinateReadingItemAtURL:saveDirURL
+    [coordinator coordinateReadingItemAtURL:stagedSaveDir
                                     options:NSFileCoordinatorReadingForUploading
                                       error:&coordErr
                                  byAccessor:^(NSURL *newURL) {
@@ -113,6 +273,7 @@ NSURL *TOTKSaveExportCreateZip(NSURL *saveDirURL, NSURL *destinationDirURL, NSDa
             stagedURL = destURL;
         }
     }];
+    [fm removeItemAtURL:stageRoot error:nil];
     if (!stagedURL) {
         if (errorOut) {
             *errorOut = copyErr ?: coordErr ?: save_export_error(4, @"打包存档 ZIP 失败。", @"Failed to package save ZIP.");
@@ -133,6 +294,7 @@ NSURL *TOTKSaveExportCreateZip(NSURL *saveDirURL, NSURL *destinationDirURL, NSDa
     UIButton *_exportButton;
     UILabel *_statusLabel;
     BOOL _exporting;
+    BOOL _gamepadCaptureHeld;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame onBack:(void (^)(void))onBack {
@@ -260,10 +422,45 @@ NSURL *TOTKSaveExportCreateZip(NSURL *saveDirURL, NSURL *destinationDirURL, NSDa
     [vc presentViewController:alert animated:YES completion:nil];
 }
 
+- (BOOL)isCapturingGamepadInput {
+    return _gamepadCaptureHeld;
+}
+
+- (void)beginGamepadInputCapture {
+    if (!_gamepadCaptureHeld) {
+        _gamepadCaptureHeld = YES;
+        runtime_gamepad_text_capture(1);
+    }
+}
+
+- (void)endGamepadInputCapture {
+    if (_gamepadCaptureHeld) {
+        _gamepadCaptureHeld = NO;
+        runtime_gamepad_text_capture(0);
+    }
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (!self.window && !self.superview) {
+        [self endGamepadInputCapture];
+    }
+}
+
+- (void)dealloc {
+    if (_gamepadCaptureHeld) {
+        _gamepadCaptureHeld = NO;
+        runtime_gamepad_text_capture(0);
+    }
+}
+
 - (void)handleBack {
     void (^go)(void) = _onBack;
     _onBack = nil;
     if (go) go();
+    if (!self.window) {
+        [self endGamepadInputCapture];
+    }
 }
 
 - (void)reloadUsers {

@@ -19,6 +19,8 @@
    runs on the main thread without starting the game. */
 @interface TOTKStartView : UIView
 - (instancetype)initWithFrame:(CGRect)frame onStart:(void (^)(void))onStart;
+- (void)pauseControllerPolling;
+- (void)resumeControllerPolling;
 #if !SHELL_PORT
 @property (nonatomic, copy) void (^onManageUsers)(void);
 - (instancetype)initWithFrame:(CGRect)frame onStart:(void (^)(void))onStart

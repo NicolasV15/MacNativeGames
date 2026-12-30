@@ -8,6 +8,8 @@
    onBack, onStart, and optional onManageUsers (!SHELL_PORT) run on the main thread; the view does not remove itself. */
 @interface TOTKAdvancedView : UIView
 - (instancetype)initWithFrame:(CGRect)frame onBack:(void (^)(void))onBack onStart:(void (^)(void))onStart;
+- (void)pauseControllerPolling;
+- (void)resumeControllerPolling;
 #if !SHELL_PORT
 @property (nonatomic, copy) void (^onManageUsers)(void);
 - (instancetype)initWithFrame:(CGRect)frame onBack:(void (^)(void))onBack onStart:(void (^)(void))onStart

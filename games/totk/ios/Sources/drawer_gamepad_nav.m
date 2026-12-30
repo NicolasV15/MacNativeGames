@@ -106,6 +106,14 @@ static BOOL nav_control_focusable(UIControl *c) {
 }
 
 - (void)stop {
+    [self stopReleasingInput:YES];
+}
+
+- (void)stopKeepingInputCapture {
+    [self stopReleasingInput:NO];
+}
+
+- (void)stopReleasingInput:(BOOL)releaseInput {
     if (_pollTimer) {
         dispatch_source_cancel(_pollTimer);
         _pollTimer = nil;
@@ -118,7 +126,7 @@ static BOOL nav_control_focusable(UIControl *c) {
     _prevB = NO;
     if (_inputBlocked) {
         _inputBlocked = NO;
-        runtime_gamepad_text_capture(0);
+        if (releaseInput) runtime_gamepad_text_capture(0);
     }
 }
 

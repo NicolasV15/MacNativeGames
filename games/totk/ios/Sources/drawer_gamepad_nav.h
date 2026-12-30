@@ -28,6 +28,10 @@ NS_ASSUME_NONNULL_BEGIN
 /* Stop polling, clear focus highlight, and restore game input (idempotent). */
 - (void)stop;
 
+/* Stop polling and clear focus highlight without releasing runtime_gamepad_text_capture(1),
+   used when handing off active gamepad input capture directly to another modal UI (e.g. TOTKUserProfileView). */
+- (void)stopKeepingInputCapture;
+
 /* Replace the navigable control list and refresh focus highlight. */
 - (void)updateControls:(NSArray<UIControl *> *)controls;
 

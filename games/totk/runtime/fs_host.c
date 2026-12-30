@@ -61,13 +61,24 @@ static pthread_once_t once = PTHREAD_ONCE_INIT;
 static void need(int c, const char *m) { if (!c) runtime_fail(m); }
 
 /* Save in progress: a save-data file open for writing, or save data changed in the last 3 s and not committed yet (TOTK
-   writes a slot's files back to back and then commits; between the files nothing is open for a moment). */
+   writes a slot's files back to back and then commits; between the files nothing is open for a moment).
+   save_seq is a monotonic generation counter incremented on every save-mount mutation and save commit so save
+   exporters can detect concurrent writes across a snapshot copy. */
 static _Atomic int save_writers, save_dirty;
-static _Atomic uint64_t save_changed_ns;
-static void save_touched(void) { atomic_store(&save_changed_ns, runtime_now_ns()); atomic_store(&save_dirty, 1); }
+static _Atomic uint64_t save_changed_ns, save_seq;
+static void save_touched(void) {
+    atomic_fetch_add_explicit(&save_seq, 1, memory_order_seq_cst);
+    atomic_store_explicit(&save_changed_ns, runtime_now_ns(), memory_order_seq_cst);
+    atomic_store_explicit(&save_dirty, 1, memory_order_seq_cst);
+}
 int runtime_fs_save_busy(void) {
-    if (atomic_load(&save_writers) > 0) return 1;
-    return atomic_load(&save_dirty) && runtime_now_ns() - atomic_load(&save_changed_ns) < 3000000000ull;
+    if (atomic_load_explicit(&save_writers, memory_order_seq_cst) > 0) return 1;
+    return atomic_load_explicit(&save_dirty, memory_order_seq_cst) &&
+           runtime_now_ns() - atomic_load_explicit(&save_changed_ns, memory_order_seq_cst) < 3000000000ull;
+}
+uint64_t runtime_fs_save_generation(void);
+uint64_t runtime_fs_save_generation(void) {
+    return atomic_load_explicit(&save_seq, memory_order_seq_cst);
 }
 static void make_dir(const char *p) { if (mkdir(p, 0700) && errno != EEXIST) runtime_fail("create profile storage directory"); }
 static void make_one_dir(const char *path) {
@@ -280,7 +291,8 @@ static unsigned commit(const char *name) {
     pthread_mutex_unlock(&lock);
     if (!found) return R_PATH_NOT_FOUND;
     for (int i = 0; i < NFILES; i++) { pthread_mutex_lock(&lock); int fd = file_notes[i].open ? files[i].fd : -1; pthread_mutex_unlock(&lock); if (fd >= 0) fcntl(fd, F_FULLFSYNC); }
-    if (save && !(getenv("TOTK_PROBE_NEGATIVE") && atoi(getenv("TOTK_PROBE_NEGATIVE")) == 23)) atomic_store(&save_dirty, 0);   /* 23: probe-save's negative control */
+    if (save) atomic_fetch_add_explicit(&save_seq, 1, memory_order_seq_cst);
+    if (save && !(getenv("TOTK_PROBE_NEGATIVE") && atoi(getenv("TOTK_PROBE_NEGATIVE")) == 23)) atomic_store_explicit(&save_dirty, 0, memory_order_seq_cst);   /* 23: probe-save's negative control */
     if (save && !use_dm_save) runtime_cloud_save_changed();   /* a complete save: copied to the sync folder shortly */
     return 0;
 }
@@ -304,8 +316,9 @@ static unsigned open_file(uint64_t *out, const char *path, int mode) {
     runtime_autoload_save_file_opened(path);   /* TOTK_AUTOLOAD: a slot's caption.sav starts the presses, its progress.sav ends them */
     pthread_mutex_lock(&lock);
     for (int i = 0; i < NFILES; i++) if (!file_notes[i].open) {
-        files[i] = (File){fd, mode, save_writer}; handle_note_open(&file_notes[i], path); *out = FILE_BASE + (uint64_t)i; pthread_mutex_unlock(&lock);
-        if (save_writer) { atomic_fetch_add(&save_writers, 1); save_touched(); }
+        files[i] = (File){fd, mode, save_writer}; handle_note_open(&file_notes[i], path); *out = FILE_BASE + (uint64_t)i;
+        if (save_writer) { atomic_fetch_add_explicit(&save_writers, 1, memory_order_seq_cst); save_touched(); }
+        pthread_mutex_unlock(&lock);
         return 0;
     }
     pthread_mutex_unlock(&lock); runtime_fail("host file handle table full");
@@ -367,7 +380,7 @@ static unsigned create_file(const char *path, int64_t size) {
 }
 static unsigned delete_file(const char *path) { char p[1100]; unsigned r = save_change_path(path, p, sizeof p); if (r) return r; return unlink(p) ? errno_result() : 0; }
 static unsigned rename_file(const char *from, const char *to) {
-    char a[1100], b[1100]; unsigned r = save_change_path(from, a, sizeof a); if (!r) r = host_path(to, b, sizeof b); if (r) return r;
+    char a[1100], b[1100]; unsigned r = save_change_path(from, a, sizeof a); if (!r) r = save_change_path(to, b, sizeof b); if (r) return r;
     struct stat st; if (!stat(b, &st)) return R_ALREADY_EXISTS;
     return rename(a, b) ? errno_result() : 0;
 }

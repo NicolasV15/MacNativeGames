@@ -161,13 +161,22 @@ class IosW3MainWiringContractTests(unittest.TestCase):
         present_fn = _extract_method(self.main, '- (void)presentUserProfiles {')
         self.assertIn('[TOTKUserProfileViewController new]', present_fn)
         self.assertIn('[self presentViewController:vc animated:YES completion:nil];', present_fn)
+        self.assertIn('[self.startView pauseControllerPolling];', present_fn)
+        self.assertIn('[weakSelf.startView resumeControllerPolling];', present_fn)
+        self.assertIn('if (captureGamepad) [vc beginGamepadInputCapture];', present_fn)
 
         prep = _extract_method(self.main, '- (void)prepareAndStart {')
+        self.assertIn('self.startView = startView;', prep)
         self.assertIn('startView.onManageUsers = ^{ [weak presentUserProfiles]; };', prep)
 
         toggle = _extract_method(self.main, '- (void)toggleQuickSettings {')
         self.assertIn('drawer.onManageUsers = ^{', toggle)
+        self.assertIn('[d stopTimerKeepingGamepadCapture];', toggle)
         self.assertIn('[strongSelf presentUserProfiles];', toggle)
+
+        manage_tapped = _extract_method(self.main, '- (void)manageUsersTapped {')
+        self.assertIn('if (cb) {', manage_tapped)
+        self.assertLess(manage_tapped.index('cb();'), manage_tapped.index('[self dismissTapped];'))
 
         launch = _extract_method(self.main, '- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)options {')
         self.assertIn('if (!getenv("TOTK_ROMFS_MODS"))', launch)
@@ -364,6 +373,272 @@ int main(int argc, char **argv) {{
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertEqual(run.stdout.strip(), 'PASS_W3_BEHAVIOR')
 
+    def test_save_export_committed_snapshot_waits_and_refuses_on_busy_race(self):
+        import zipfile
+        probe = r'''
+#import <Foundation/Foundation.h>
+#include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "user_profile_view.h"
+
+/* Real fs_host.c symbols exercised through runtime_fs_host_override + direct busy/generation checks. */
+extern void *runtime_fs_host_override(const char *name);
+extern int runtime_fs_save_busy(void);
+extern uint64_t runtime_fs_save_generation(void);
+extern void runtime_account_uid(uint64_t out[2]);
+
+typedef unsigned (*mount_save_fn)(const char *, const uint64_t *);
+typedef unsigned (*mount_temp_fn)(const char *);
+typedef unsigned (*create_file_fn)(const char *, int64_t);
+typedef unsigned (*open_file_fn)(uint64_t *, const char *, int);
+typedef unsigned (*write_file_fn)(uint64_t, int64_t, const void *, uint64_t, const int32_t *);
+typedef void (*close_file_fn)(uint64_t);
+typedef unsigned (*commit_fn)(const char *);
+
+static _Atomic uint64_t gFakeClockNs = 10000000000ULL;
+uint64_t runtime_now_ns(void) { return atomic_load(&gFakeClockNs); }
+_Noreturn void runtime_fail(const char *m) { fprintf(stderr, "runtime_fail: %s\n", m); exit(99); }
+void *runtime_module_base(const char *name) { (void)name; return NULL; }
+void runtime_fs_log(const char *what, const char *path) { (void)what; (void)path; }
+void dm_guest_write_prepare(void *p, size_t n) { (void)p; (void)n; }
+void runtime_autoload_save_file_opened(const char *path) { (void)path; }
+int runtime_romfs_owns(const char *path) { (void)path; return 0; }
+int runtime_romfs_unmount(const char *name) { (void)name; return 0; }
+int runtime_romfs_handle(uint64_t h) { (void)h; return 0; }
+unsigned runtime_romfs_open(uint64_t *o, const char *p, int m) { (void)o; (void)p; (void)m; return 1; }
+unsigned runtime_romfs_read(uint64_t *o, uint64_t h, int64_t off, void *b, uint64_t s) { (void)o; (void)h; (void)off; (void)b; (void)s; return 1; }
+unsigned runtime_romfs_size(int64_t *o, uint64_t h) { (void)o; (void)h; return 1; }
+void runtime_romfs_close(uint64_t h) { (void)h; }
+unsigned runtime_romfs_entry_type(int *o, const char *p) { (void)o; (void)p; return 1; }
+void hle_signal_system_event(void *e) { (void)e; }
+void hle_bind_system_event(void *e, int v) { (void)e; (void)v; }
+
+typedef struct {
+    write_file_fn write_file;
+    close_file_fn close_file;
+    commit_fn commit;
+    uint64_t handle;
+} SlowWriterArgs;
+
+static void *slow_save_writer(void *arg) {
+    SlowWriterArgs *a = (SlowWriterArgs *)arg;
+    usleep(120000);   /* hold open save write across initial export check */
+    const char *part2 = "COMMITTED_PART2";
+    assert(a->write_file(a->handle, 15, part2, 15, NULL) == 0);
+    a->close_file(a->handle);
+    assert(a->commit("save") == 0);
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 3);
+    const char *profileDir = argv[1];
+    const char *zipDir = argv[2];
+    setenv("TOTK_PROFILE_DIR", profileDir, 1);
+
+    mount_save_fn mount_save = (mount_save_fn)runtime_fs_host_override("_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE");
+    mount_temp_fn mount_temp = (mount_temp_fn)runtime_fs_host_override("_ZN2nn2fs21MountTemporaryStorageEPKc");
+    create_file_fn create_file = (create_file_fn)runtime_fs_host_override("_ZN2nn2fs10CreateFileEPKcl");
+    open_file_fn open_file = (open_file_fn)runtime_fs_host_override("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci");
+    write_file_fn write_file = (write_file_fn)runtime_fs_host_override("_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE");
+    close_file_fn close_file = (close_file_fn)runtime_fs_host_override("_ZN2nn2fs9CloseFileENS0_10FileHandleE");
+    commit_fn commit = (commit_fn)runtime_fs_host_override("_ZN2nn2fs6CommitEPKc");
+    assert(mount_save && mount_temp && create_file && open_file && write_file && close_file && commit);
+
+    uint64_t uid[2] = {0, 0};
+    runtime_account_uid(uid);
+    assert(mount_save("save", uid) == 0);
+    assert(mount_temp("temp") == 0);
+
+    /* Put a scratch file in temp: to verify volatile temp/ does not contaminate save ZIP or busy state. */
+    uint64_t gen0 = runtime_fs_save_generation();
+    assert(create_file("temp:/scratch.tmp", 8) == 0);
+    assert(!runtime_fs_save_busy());
+    assert(runtime_fs_save_generation() == gen0);
+
+    /* 1. Open save file for writing and leave it half-written -> export MUST refuse cleanly (code 5). */
+    assert(create_file("save:/progress.sav", 30) == 0);
+    uint64_t genAfterCreate = runtime_fs_save_generation();
+    assert(genAfterCreate > gen0);
+    uint64_t h = 0;
+    assert(open_file(&h, "save:/progress.sav", 2 /* OPEN_WRITE */) == 0);
+    const char *part1 = "HALFWRITTEN_01_";
+    assert(write_file(h, 0, part1, 15, NULL) == 0);
+    assert(runtime_fs_save_busy() == 1);
+
+    @autoreleasepool {
+        NSURL *saveURL = [NSURL fileURLWithPath:@(profileDir) isDirectory:YES];
+        NSURL *outURL = [NSURL fileURLWithPath:@(zipDir) isDirectory:YES];
+        NSDate *ts = [NSDate dateWithTimeIntervalSince1970:1798641466];
+
+        NSError *err = nil;
+        NSURL *refused = TOTKSaveExportCreateZipWithTimeout(saveURL, outURL, ts, 80, &err);
+        assert(refused == nil && err != nil && err.code == 5);
+
+        /* 2. Background writer finishes pwrite + close + commit while exporter waits across commit boundary. */
+        SlowWriterArgs args = {write_file, close_file, commit, h};
+        pthread_t th;
+        assert(pthread_create(&th, NULL, slow_save_writer, &args) == 0);
+
+        err = nil;
+        NSURL *zipURL = TOTKSaveExportCreateZipWithTimeout(saveURL, outURL, ts, 2000, &err);
+        pthread_join(th, NULL);
+        assert(zipURL != nil && err == nil);
+        assert(!runtime_fs_save_busy());
+        assert(runtime_fs_save_generation() > genAfterCreate);
+        printf("ZIP=%s\n", zipURL.path.UTF8String);
+    }
+    puts("PASS_SAVE_SNAPSHOT");
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory(prefix='ios-save-snap-') as td:
+            root = Path(td)
+            profile = root / 'Documents/save'
+            profile.mkdir(parents=True)
+            zip_dir = root / 'zips'
+            zip_dir.mkdir()
+            src = root / 'probe.m'
+            exe = root / 'probe'
+            src.write_text(probe, encoding='utf-8')
+            cmd = [
+                'xcrun', 'clang', '-fobjc-arc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                '-DGAME_TOTK_RT=1',
+                '-I', str(IOS_SRC), '-I', str(TOTK / 'runtime'),
+                '-I', str(TOTK / 'third_party/d2r_gfx/gfx/nvn/include'),
+                str(src),
+                str(IOS_SRC / 'user_profile_view.m'),
+                str(TOTK / 'runtime/fs_host.c'),
+                str(TOTK / 'runtime/account.c'),
+                '-framework', 'Foundation', '-framework', 'CoreFoundation',
+                '-o', str(exe),
+            ]
+            build = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            run = subprocess.run([str(exe), str(profile), str(zip_dir)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn('PASS_SAVE_SNAPSHOT', run.stdout)
+
+            zip_line = next(l for l in run.stdout.splitlines() if l.startswith('ZIP='))
+            zip_path = Path(zip_line.split('=', 1)[1])
+            with zipfile.ZipFile(zip_path, 'r') as zf:
+                names = zf.namelist()
+                sav = [n for n in names if n.endswith('progress.sav')]
+                self.assertEqual(len(sav), 1, names)
+                self.assertEqual(zf.read(sav[0]), b'HALFWRITTEN_01_COMMITTED_PART2')
+                self.assertFalse(any('/temp/' in n or n.endswith('scratch.tmp') for n in names), names)
+
+    def test_drawer_to_user_profile_continuous_gamepad_capture_handoff(self):
+        mac_sdk_r = subprocess.run(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], capture_output=True, text=True)
+        if mac_sdk_r.returncode != 0 or not mac_sdk_r.stdout.strip():
+            self.skipTest('macosx SDK required for Catalyst UIKit probe')
+        mac_sdk = mac_sdk_r.stdout.strip()
+        probe = r'''
+#import <UIKit/UIKit.h>
+#import "drawer_gamepad_nav.h"
+#import "user_profile_view.h"
+#include <assert.h>
+#include <stdio.h>
+
+static int gHistory[32];
+static int gHistoryCount = 0;
+static int gCaptureState = 0;
+static int gOffCalls = 0;
+
+void runtime_gamepad_text_capture(int on) {
+    int v = on ? 1 : 0;
+    if (gHistoryCount < 32) gHistory[gHistoryCount++] = v;
+    gCaptureState = v;
+    if (!v) gOffCalls++;
+}
+
+int main(void) {
+    @autoreleasepool {
+        /* 1. Drawer starts capture -> hands off via stopKeepingInputCapture -> TOTKUserProfileView takes over:
+           runtime_gamepad_text_capture(0) MUST NOT be called during drawer stop or drawer nav dealloc! */
+        TOTKUserProfileView *profileView = nil;
+        @autoreleasepool {
+            UISwitch *sw = [UISwitch new];
+            TOTKDrawerGamepadNav *nav = [[TOTKDrawerGamepadNav alloc] initWithControls:@[sw] onDismiss:nil];
+            [nav start];
+            assert(nav.isActive && gCaptureState == 1 && gOffCalls == 0);
+
+            [nav stopKeepingInputCapture];
+            assert(!nav.isActive && gCaptureState == 1 && gOffCalls == 0);
+
+            profileView = [[TOTKUserProfileView alloc] initWithFrame:CGRectMake(0, 0, 600, 400) onBack:^{}];
+            [profileView beginGamepadInputCapture];
+            assert(profileView.isCapturingGamepadInput && gCaptureState == 1 && gOffCalls == 0);
+            /* nav deallocs when inner autoreleasepool exits: must STILL not release capture. */
+        }
+        assert(gCaptureState == 1 && gOffCalls == 0);
+
+        /* 2. Dismissing TOTKUserProfileView releases capture exactly once; subsequent dealloc does not double-release. */
+        [profileView performSelector:@selector(handleBack)];
+        assert(!profileView.isCapturingGamepadInput && gCaptureState == 0 && gOffCalls == 1);
+        profileView = nil;
+        assert(gOffCalls == 1);
+
+        /* 3. Verify dealloc alone releases capture if handleBack/endGamepadInputCapture was never called. */
+        @autoreleasepool {
+            TOTKUserProfileView *pv2 = [[TOTKUserProfileView alloc] initWithFrame:CGRectMake(0, 0, 600, 400) onBack:^{}];
+            [pv2 beginGamepadInputCapture];
+            assert(gCaptureState == 1 && gOffCalls == 1);
+        }
+        assert(gCaptureState == 0 && gOffCalls == 2);
+
+        /* First sequence before handleBack contained only 1s and zero 0s. */
+        assert(gHistoryCount >= 3 && gHistory[0] == 1 && gHistory[1] == 1 && gHistory[2] == 0);
+        puts("PASS_CAPTURE_HANDOFF");
+    }
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory(prefix='ios-capture-handoff-') as td:
+            root = Path(td)
+            src = root / 'probe.m'
+            exe = root / 'probe'
+            src.write_text(probe, encoding='utf-8')
+            cmd = [
+                'xcrun', '--sdk', 'macosx', 'clang',
+                '-target', 'arm64-apple-ios17.0-macabi',
+                '-isysroot', mac_sdk,
+                '-iframework', f'{mac_sdk}/System/iOSSupport/System/Library/Frameworks',
+                '-fobjc-arc', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations',
+                '-DGAME_TOTK_RT=1',
+                '-I', str(IOS_SRC), '-I', str(TOTK / 'runtime'),
+                '-I', str(TOTK / 'third_party/d2r_gfx/gfx/nvn/include'),
+                str(src),
+                str(IOS_SRC / 'drawer_gamepad_nav.m'),
+                str(IOS_SRC / 'user_profile_view.m'),
+                str(TOTK / 'runtime/account.c'),
+                '-framework', 'UIKit', '-framework', 'Foundation', '-framework', 'GameController',
+                '-framework', 'QuartzCore', '-framework', 'CoreGraphics', '-framework', 'CoreFoundation',
+                '-o', str(exe),
+            ]
+            # Stub runtime_fail / hle_* for account.c
+            stubs = root / 'stubs.c'
+            stubs.write_text(
+                '#include <stdio.h>\n#include <stdlib.h>\n'
+                '_Noreturn void runtime_fail(const char *m) { fprintf(stderr, "fail: %s\\n", m); exit(99); }\n'
+                'void hle_signal_system_event(void *e) { (void)e; }\n'
+                'void hle_bind_system_event(void *e, int v) { (void)e; (void)v; }\n',
+                encoding='utf-8',
+            )
+            cmd.insert(-2, str(stubs))
+            build = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            import os
+            env = dict(os.environ, TOTK_PROFILE_DIR=str(root / 'profile'))
+            run = subprocess.run([str(exe)], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn('PASS_CAPTURE_HANDOFF', run.stdout)
+
 
 @unittest.skipUnless(_has_sdk('iphoneos'), 'requires macOS with iphoneos SDK')
 class IosW3CompileAndSymbolIsolationTests(unittest.TestCase):
@@ -431,6 +706,32 @@ class IosW3CompileAndSymbolIsolationTests(unittest.TestCase):
                     else:
                         self.assertIn('_runtime_mouse_set', nm_u)
 
+                    for extra_src in ('user_profile_view.m', 'start_screen.m', 'advanced_view.m',
+                                      'preflight_check.m', 'drawer_gamepad_nav.m'):
+                        eobj = tmp / f'{label}_{extra_src}.o'
+                        ecmd = [
+                            'xcrun', '--sdk', 'iphoneos', 'clang',
+                            '-arch', 'arm64', '-target', 'arm64-apple-ios26.0',
+                            '-fobjc-arc', '-Wall', '-Wextra', '-Werror',
+                            *defs, *inc_native, '-c', str(IOS_SRC / extra_src), '-o', str(eobj),
+                        ]
+                        er = subprocess.run(ecmd, capture_output=True, text=True, timeout=60)
+                        self.assertEqual(er.returncode, 0, f'{label} {extra_src} failed:\n{er.stderr}')
+
+                    fs_obj = tmp / f'{label}_fs_host.o'
+                    fs_cmd = [
+                        'xcrun', '--sdk', 'iphoneos', 'clang',
+                        '-arch', 'arm64', '-target', 'arm64-apple-ios26.0',
+                        '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                        '-DGAME_TOTK_RT=1', *defs, *inc_native,
+                        '-c', str(TOTK / 'runtime/fs_host.c'), '-o', str(fs_obj),
+                    ]
+                    fr = subprocess.run(fs_cmd, capture_output=True, text=True, timeout=60)
+                    self.assertEqual(fr.returncode, 0, f'{label} fs_host.c failed:\n{fr.stderr}')
+                    fs_nm = subprocess.check_output(['nm', '-g', str(fs_obj)], text=True)
+                    self.assertIn('_runtime_fs_save_busy', fs_nm)
+                    self.assertIn('_runtime_fs_save_generation', fs_nm)
+
             for game, define in shell_ports:
                 with self.subTest(port=game):
                     inc = ['-I', str(IOS_SRC)]
@@ -444,7 +745,7 @@ class IosW3CompileAndSymbolIsolationTests(unittest.TestCase):
                         '-idirafter', str(TOTK / 'third_party/d2r_gfx/gfx/nvn/include'),
                     ]
                     objs = []
-                    for src_name in ('main.m', 'drawer_gamepad_nav.m', 'preflight_check.m'):
+                    for src_name in ('main.m', 'drawer_gamepad_nav.m', 'preflight_check.m', 'user_profile_view.m', 'start_screen.m', 'advanced_view.m'):
                         obj = tmp / f'{game}_{src_name}.o'
                         cmd = [
                             'xcrun', '--sdk', 'iphoneos', 'clang',
