@@ -26,6 +26,14 @@
 #include "totk_contrib_upload.h"   // the shader inbox: asked once, sent while playing
 #import "touch_pad.h"
 #import "start_screen.h"
+#import "drawer_gamepad_nav.h"
+#import "preflight_check.h"
+#if !SHELL_PORT
+#import "user_profile_view.h"
+#endif
+#if defined(GAME_BOTW190) && !SHELL_PORT
+#include "botw190_ios_cheats.h"
+#endif
 
 int totk_host_main(int argc, char **argv);
 void runtime_ios_attach_layer(CAMetalLayer *layer, UIView *host);
@@ -34,6 +42,38 @@ void runtime_ios_sync_safe_area(UIView *host);
 #if !SHELL_PORT
 void runtime_ios_sync_link_hz(void);
 void nvn_fps_lock_set(int fps);
+#endif
+#if defined(GAME_BOTW190) && !SHELL_PORT
+extern int runtime_botw190_ios_cheats_available(void) __attribute__((weak_import));
+extern uint32_t runtime_botw190_ios_cheats_supported(void) __attribute__((weak_import));
+extern uint32_t runtime_botw190_ios_cheats_mask(void) __attribute__((weak_import));
+extern int runtime_botw190_ios_cheat_set(uint32_t bits, int on) __attribute__((weak_import));
+extern int runtime_botw190_ios_cheats_set_mask(uint32_t mask) __attribute__((weak_import));
+static BOOL g_botw190_cheats_env_locked;
+static NSString *botw190_cheats_format(uint32_t mask) {
+    (void)botw190_ios_cheat_sites;
+    NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithCapacity:4];
+    if (mask & BOTW190_IOS_CHEAT_DURABILITY) [parts addObject:@"durability"];
+    if (mask & BOTW190_IOS_CHEAT_INVINCIBLE) [parts addObject:@"invincible"];
+    if (mask & BOTW190_IOS_CHEAT_STAMINA)    [parts addObject:@"stamina"];
+    if (mask & BOTW190_IOS_CHEAT_ARROWS)     [parts addObject:@"arrows"];
+    return [parts componentsJoinedByString:@","];
+}
+#elif !SHELL_PORT
+enum {
+    TOTK_CHEAT_ON      = 1,
+    TOTK_CHEAT_REFUSED = 2,
+    TOTK_CHEAT_CODE    = 4,
+    TOTK_CHEAT_TITLE   = 8,
+    TOTK_CHEAT_MASTER  = 16,
+};
+extern int runtime_cheats_ready(void) __attribute__((weak_import));
+extern int runtime_cheats_count(void) __attribute__((weak_import));
+extern const char *runtime_cheats_name(int i) __attribute__((weak_import));
+extern const char *runtime_cheats_name_zh(int i) __attribute__((weak_import));
+extern int runtime_cheats_state(int i) __attribute__((weak_import));
+extern void runtime_cheats_problem(int i, char *out, size_t n) __attribute__((weak_import));
+extern int runtime_cheats_set(int i, int on) __attribute__((weak_import));
 #endif
 #if !defined(GAME_NS2) || defined(GAME_TOTK2) || defined(GAME_BOTW2)
 #define TOTK_USE_PROFILES 1
@@ -407,10 +447,31 @@ static void quick_apply_fps(int fps) {
 
 static const int kQuickHudModes[] = {HUD_MODE_OFF, HUD_MODE_BARE, HUD_MODE_MINIMAL, HUD_MODE_ALL, HUD_MODE_FULL};
 
+#if !SHELL_PORT
+@interface TOTKUserProfileViewController : UIViewController
+@end
+@implementation TOTKUserProfileViewController
+- (void)loadView {
+    __weak TOTKUserProfileViewController *weakSelf = self;
+    self.view = [[TOTKUserProfileView alloc] initWithFrame:CGRectZero onBack:^{
+        [weakSelf dismissViewControllerAnimated:YES completion:nil];
+    }];
+}
+- (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
+- (BOOL)prefersStatusBarHidden { return YES; }
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
+@end
+#endif
+
 @interface TOTKQuickDrawerView : UIView
 @property(nonatomic,copy) void (^onDismiss)(void);
+#if !SHELL_PORT
+@property(nonatomic,copy) void (^onManageUsers)(void);
+#endif
 - (instancetype)initWithFrame:(CGRect)frame hostView:(UIView *)hostView;
 - (void)refreshTelemetry;
+- (void)startGamepadNav;
+- (void)stopGamepadNav;
 - (void)stopTimer;
 @end
 
@@ -422,11 +483,24 @@ static const int kQuickHudModes[] = {HUD_MODE_OFF, HUD_MODE_BARE, HUD_MODE_MINIM
     __weak UIView *_hostView;
     UISegmentedControl *_fpsSeg;
 #endif
+#if defined(GAME_BOTW190) && !SHELL_PORT
+    UISwitch *_cheatDurability;
+    UISwitch *_cheatInvincible;
+    UISwitch *_cheatStamina;
+    UISwitch *_cheatArrows;
+    UILabel *_cheatEnvNote;
+#elif !SHELL_PORT
+    NSMutableArray<UISwitch *> *_vmCheatSwitches;
+    NSMutableArray<UILabel *> *_vmCheatReasons;
+    NSMutableArray<NSNumber *> *_vmCheatIndices;
+#endif
     UISegmentedControl *_hudSeg;
     UISwitch *_touchVisSwitch;
     UISlider *_opacitySlider;
     UISlider *_scaleSlider;
     UISegmentedControl *_layoutSeg;
+    NSMutableArray<UIControl *> *_navControls;
+    TOTKDrawerGamepadNav *_gamepadNav;
     NSTimer *_timer;
 }
 
@@ -441,6 +515,7 @@ static const int kQuickHudModes[] = {HUD_MODE_OFF, HUD_MODE_BARE, HUD_MODE_MINIM
 #else
     (void)hostView;
 #endif
+    _navControls = [NSMutableArray array];
     self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.35];
 
@@ -518,6 +593,7 @@ static const int kQuickHudModes[] = {HUD_MODE_OFF, HUD_MODE_BARE, HUD_MODE_MINIM
     _fpsSeg.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     [_fpsSeg addTarget:self action:@selector(fpsChanged) forControlEvents:UIControlEventValueChanged];
     [stack addArrangedSubview:_fpsSeg];
+    [_navControls addObject:_fpsSeg];
 #endif
 
     [stack addArrangedSubview:[self sectionLabel:qtext(@"性能信息", @"HUD Overlay")]];
@@ -527,6 +603,7 @@ static const int kQuickHudModes[] = {HUD_MODE_OFF, HUD_MODE_BARE, HUD_MODE_MINIM
     _hudSeg.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     [_hudSeg addTarget:self action:@selector(hudChanged) forControlEvents:UIControlEventValueChanged];
     [stack addArrangedSubview:_hudSeg];
+    [_navControls addObject:_hudSeg];
 
     [stack addArrangedSubview:[self sectionLabel:qtext(@"触控设置", @"Touch Controls")]];
     _touchVisSwitch = [UISwitch new];
@@ -539,6 +616,7 @@ static const int kQuickHudModes[] = {HUD_MODE_OFF, HUD_MODE_BARE, HUD_MODE_MINIM
     visRow.alignment = UIStackViewAlignmentCenter;
     visRow.distribution = UIStackViewDistributionEqualSpacing;
     [stack addArrangedSubview:visRow];
+    [_navControls addObject:_touchVisSwitch];
 
     _opacityValueLabel = [UILabel new];
     _opacityValueLabel.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightRegular];
@@ -549,6 +627,7 @@ static const int kQuickHudModes[] = {HUD_MODE_OFF, HUD_MODE_BARE, HUD_MODE_MINIM
     _opacitySlider.maximumValue = 0.90f;
     [_opacitySlider addTarget:self action:@selector(opacityChanged) forControlEvents:UIControlEventValueChanged];
     [stack addArrangedSubview:_opacitySlider];
+    [_navControls addObject:_opacitySlider];
 
     _scaleValueLabel = [UILabel new];
     _scaleValueLabel.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightRegular];
@@ -559,6 +638,7 @@ static const int kQuickHudModes[] = {HUD_MODE_OFF, HUD_MODE_BARE, HUD_MODE_MINIM
     _scaleSlider.maximumValue = 1.35f;
     [_scaleSlider addTarget:self action:@selector(scaleChanged) forControlEvents:UIControlEventValueChanged];
     [stack addArrangedSubview:_scaleSlider];
+    [_navControls addObject:_scaleSlider];
 
     _layoutSeg = [[UISegmentedControl alloc] initWithItems:@[
         qtext(@"标准", @"Default"), qtext(@"紧凑", @"Compact"), qtext(@"贴边", @"Edge")
@@ -566,8 +646,103 @@ static const int kQuickHudModes[] = {HUD_MODE_OFF, HUD_MODE_BARE, HUD_MODE_MINIM
     _layoutSeg.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     [_layoutSeg addTarget:self action:@selector(layoutChanged) forControlEvents:UIControlEventValueChanged];
     [stack addArrangedSubview:_layoutSeg];
+    [_navControls addObject:_layoutSeg];
+
+#if defined(GAME_BOTW190) && !SHELL_PORT
+    [stack addArrangedSubview:[self sectionLabel:qtext(@"内置金手指", @"Built-in Cheats")]];
+    _cheatDurability = [self addBotw190CheatRow:qtext(@"装备不磨损", @"Equipment durability")
+                                            bit:BOTW190_IOS_CHEAT_DURABILITY toStack:stack];
+    _cheatInvincible = [self addBotw190CheatRow:qtext(@"无敌（含冰水）", @"Invincible incl. cold water")
+                                            bit:BOTW190_IOS_CHEAT_INVINCIBLE toStack:stack];
+    _cheatStamina    = [self addBotw190CheatRow:qtext(@"无限精力", @"Infinite stamina")
+                                            bit:BOTW190_IOS_CHEAT_STAMINA toStack:stack];
+    _cheatArrows     = [self addBotw190CheatRow:qtext(@"无限箭矢", @"Infinite arrows")
+                                            bit:BOTW190_IOS_CHEAT_ARROWS toStack:stack];
+    if (g_botw190_cheats_env_locked) {
+        _cheatEnvNote = [UILabel new];
+        _cheatEnvNote.font = [UIFont systemFontOfSize:11 weight:UIFontWeightRegular];
+        _cheatEnvNote.textColor = [UIColor colorWithWhite:0.62 alpha:1];
+        _cheatEnvNote.numberOfLines = 0;
+        _cheatEnvNote.text = qtext(@"启动环境变量 TOTK_BOTW_CHEATS 已锁定默认值（本次实时开关仍生效）。",
+                                   @"Launch env TOTK_BOTW_CHEATS locks saved defaults (live toggles apply this session).");
+        [stack addArrangedSubview:_cheatEnvNote];
+    }
+#elif !SHELL_PORT
+    _vmCheatSwitches = [NSMutableArray array];
+    _vmCheatReasons  = [NSMutableArray array];
+    _vmCheatIndices  = [NSMutableArray array];
+    if (&runtime_cheats_ready != NULL && runtime_cheats_ready() &&
+        &runtime_cheats_count != NULL && runtime_cheats_count() > 0) {
+        int nCheats = runtime_cheats_count();
+        [stack addArrangedSubview:[self sectionLabel:qtext(@"金手指（仅数据模式）", @"Cheats (Data-Only)")]];
+        for (int i = 0; i < nCheats; i++) {
+            int st = (&runtime_cheats_state != NULL) ? runtime_cheats_state(i) : 0;
+            const char *zhName = (totk_ui_zh() && &runtime_cheats_name_zh != NULL) ? runtime_cheats_name_zh(i) : NULL;
+            const char *enName = (&runtime_cheats_name != NULL) ? runtime_cheats_name(i) : "";
+            NSString *titleText = (zhName && *zhName) ? @(zhName) : @(enName ?: "");
+            if (st & TOTK_CHEAT_TITLE) {
+                UILabel *sub = [UILabel new];
+                sub.text = titleText;
+                sub.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+                sub.textColor = [UIColor colorWithWhite:0.72 alpha:1];
+                sub.numberOfLines = 0;
+                [stack addArrangedSubview:sub];
+                continue;
+            }
+            BOOL refused = (st & TOTK_CHEAT_REFUSED) != 0;
+            BOOL master  = (st & TOTK_CHEAT_MASTER) != 0;
+            UILabel *nameLbl = [UILabel new];
+            nameLbl.text = titleText;
+            nameLbl.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+            nameLbl.textColor = refused ? [UIColor colorWithWhite:0.52 alpha:1] : [UIColor colorWithWhite:0.92 alpha:1];
+            nameLbl.numberOfLines = 0;
+            [nameLbl setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+
+            UISwitch *sw = [UISwitch new];
+            sw.tag = i;
+            sw.on = (!refused && (st & TOTK_CHEAT_ON) != 0);
+            sw.enabled = !refused && !master;
+            if (!refused && !master) {
+                [sw addTarget:self action:@selector(vmCheatChanged:) forControlEvents:UIControlEventValueChanged];
+            }
+
+            UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[nameLbl, sw]];
+            row.alignment = UIStackViewAlignmentCenter;
+            row.distribution = UIStackViewDistributionFill;
+            row.spacing = 8;
+            if (refused) row.alpha = 0.58;
+            [stack addArrangedSubview:row];
+            if (!refused && !master) [_navControls addObject:sw];
+
+            UILabel *reasonLbl = [UILabel new];
+            reasonLbl.font = [UIFont systemFontOfSize:11 weight:UIFontWeightRegular];
+            reasonLbl.textColor = refused ? [UIColor colorWithRed:0.95 green:0.75 blue:0.45 alpha:0.9]
+                                          : [UIColor colorWithWhite:0.65 alpha:1];
+            reasonLbl.numberOfLines = 0;
+            NSString *reason = [self vmCheatReasonForIndex:i state:st];
+            reasonLbl.text = reason;
+            reasonLbl.hidden = (reason.length == 0);
+            [stack addArrangedSubview:reasonLbl];
+
+            [_vmCheatSwitches addObject:sw];
+            [_vmCheatReasons addObject:reasonLbl];
+            [_vmCheatIndices addObject:@(i)];
+        }
+    }
+#endif
 
 #if !SHELL_PORT
+    UIButtonConfiguration *usersCfg = [UIButtonConfiguration tintedButtonConfiguration];
+    usersCfg.title = qtext(@"本地用户与存档", @"Users & Saves");
+    usersCfg.image = [UIImage systemImageNamed:@"person.2.fill"];
+    usersCfg.imagePadding = 8;
+    usersCfg.cornerStyle = UIButtonConfigurationCornerStyleMedium;
+    UIButton *usersBtn = [UIButton buttonWithConfiguration:usersCfg primaryAction:[UIAction actionWithHandler:^(UIAction *a) {
+        (void)a; [weakSelf manageUsersTapped];
+    }]];
+    [stack addArrangedSubview:usersBtn];
+    [_navControls addObject:usersBtn];
+
     UIButtonConfiguration *shotCfg = [UIButtonConfiguration tintedButtonConfiguration];
     shotCfg.title = qtext(@"截屏保存到相册", @"Take Screenshot");
     shotCfg.image = [UIImage systemImageNamed:@"camera.fill"];
@@ -577,7 +752,12 @@ static const int kQuickHudModes[] = {HUD_MODE_OFF, HUD_MODE_BARE, HUD_MODE_MINIM
         (void)a; [weakSelf screenshotTapped];
     }]];
     [stack addArrangedSubview:shotBtn];
+    [_navControls addObject:shotBtn];
 #endif
+
+    _gamepadNav = [[TOTKDrawerGamepadNav alloc] initWithControls:_navControls onDismiss:^{
+        [weakSelf dismissTapped];
+    }];
 
     [self syncControls];
     [self refreshTelemetry];
@@ -587,9 +767,56 @@ static const int kQuickHudModes[] = {HUD_MODE_OFF, HUD_MODE_BARE, HUD_MODE_MINIM
     return self;
 }
 
+#if defined(GAME_BOTW190) && !SHELL_PORT
+- (UISwitch *)addBotw190CheatRow:(NSString *)label bit:(uint32_t)bit toStack:(UIStackView *)stack {
+    UISwitch *sw = [UISwitch new];
+    sw.tag = (NSInteger)bit;
+    [sw addTarget:self action:@selector(botw190CheatChanged:) forControlEvents:UIControlEventValueChanged];
+    UILabel *lbl = [UILabel new];
+    lbl.text = label;
+    lbl.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    lbl.textColor = [UIColor colorWithWhite:0.92 alpha:1];
+    lbl.numberOfLines = 0;
+    [lbl setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[lbl, sw]];
+    row.alignment = UIStackViewAlignmentCenter;
+    row.distribution = UIStackViewDistributionFill;
+    row.spacing = 8;
+    [stack addArrangedSubview:row];
+    [_navControls addObject:sw];
+    return sw;
+}
+#elif !SHELL_PORT
+- (NSString *)vmCheatReasonForIndex:(int)index state:(int)st {
+    char why[192] = "";
+    if (&runtime_cheats_problem != NULL) runtime_cheats_problem(index, why, sizeof why);
+    if (st & TOTK_CHEAT_REFUSED) {
+        if (!totk_ui_zh()) {
+            if (st & TOTK_CHEAT_CODE) return @"Mac-only (requires code patching; iOS supports data-only cheats)";
+            return why[0] ? @(why) : @"Mac-only (not supported on iOS)";
+        }
+        return why[0] ? @(why) : @"仅 Mac 支持（需修改游戏代码，iOS 仅支持数据类金手指）";
+    }
+    return why[0] ? @(why) : @"";
+}
+#endif
+
 - (void)didMoveToWindow {
     [super didMoveToWindow];
-    if (self.window) [self syncControls];
+    if (self.window) {
+        [self syncControls];
+        [self startGamepadNav];
+    } else {
+        [self stopGamepadNav];
+    }
+}
+
+- (void)startGamepadNav {
+    [_gamepadNav start];
+}
+
+- (void)stopGamepadNav {
+    [_gamepadNav stop];
 }
 
 - (UILabel *)sectionLabel:(NSString *)text {
@@ -629,7 +856,81 @@ static const int kQuickHudModes[] = {HUD_MODE_OFF, HUD_MODE_BARE, HUD_MODE_MINIM
     const char *layEnv = getenv("TOTK_TOUCH_LAYOUT");
     NSString *layout = (layEnv && *layEnv) ? @(layEnv) : [NSUserDefaults.standardUserDefaults stringForKey:@"TOTK_TOUCH_LAYOUT"];
     _layoutSeg.selectedSegmentIndex = [layout isEqualToString:@"compact"] ? 1 : [layout isEqualToString:@"edge"] ? 2 : 0;
+
+#if defined(GAME_BOTW190) && !SHELL_PORT
+    [self syncBotw190Cheats];
+#elif !SHELL_PORT
+    [self syncVmCheats];
+#endif
 }
+
+#if defined(GAME_BOTW190) && !SHELL_PORT
+- (void)syncBotw190Cheats {
+    BOOL avail = (&runtime_botw190_ios_cheats_available != NULL && runtime_botw190_ios_cheats_available());
+    uint32_t supported = (avail && &runtime_botw190_ios_cheats_supported != NULL)
+        ? runtime_botw190_ios_cheats_supported() : (avail ? BOTW190_IOS_CHEAT_ALL : 0u);
+    uint32_t mask = 0u;
+    if (avail && &runtime_botw190_ios_cheats_mask != NULL) {
+        mask = runtime_botw190_ios_cheats_mask();
+    } else {
+        const char *env = getenv("TOTK_BOTW_CHEATS");
+        NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"TOTK_BOTW_CHEATS"];
+        int bad = 0;
+        botw190_ios_cheats_parse_env(env != NULL ? env : saved.UTF8String, &mask, &bad);
+    }
+    _cheatDurability.on = (mask & BOTW190_IOS_CHEAT_DURABILITY) != 0;
+    _cheatInvincible.on = (mask & BOTW190_IOS_CHEAT_INVINCIBLE) != 0;
+    _cheatStamina.on    = (mask & BOTW190_IOS_CHEAT_STAMINA) != 0;
+    _cheatArrows.on     = (mask & BOTW190_IOS_CHEAT_ARROWS) != 0;
+    _cheatDurability.enabled = avail && (supported & BOTW190_IOS_CHEAT_DURABILITY) != 0;
+    _cheatInvincible.enabled = avail && (supported & BOTW190_IOS_CHEAT_INVINCIBLE) != 0;
+    _cheatStamina.enabled    = avail && (supported & BOTW190_IOS_CHEAT_STAMINA) != 0;
+    _cheatArrows.enabled     = avail && (supported & BOTW190_IOS_CHEAT_ARROWS) != 0;
+}
+
+- (void)botw190CheatChanged:(UISwitch *)sender {
+    uint32_t bit = (uint32_t)sender.tag;
+    if (&runtime_botw190_ios_cheats_available != NULL && runtime_botw190_ios_cheats_available() &&
+        &runtime_botw190_ios_cheat_set != NULL) {
+        runtime_botw190_ios_cheat_set(bit, sender.isOn ? 1 : 0);
+    }
+    [self syncBotw190Cheats];
+    if (!g_botw190_cheats_env_locked) {
+        uint32_t mask = 0u;
+        if (_cheatDurability.on) mask |= BOTW190_IOS_CHEAT_DURABILITY;
+        if (_cheatInvincible.on) mask |= BOTW190_IOS_CHEAT_INVINCIBLE;
+        if (_cheatStamina.on)    mask |= BOTW190_IOS_CHEAT_STAMINA;
+        if (_cheatArrows.on)     mask |= BOTW190_IOS_CHEAT_ARROWS;
+        [NSUserDefaults.standardUserDefaults setObject:botw190_cheats_format(mask) forKey:@"TOTK_BOTW_CHEATS"];
+    }
+}
+#elif !SHELL_PORT
+- (void)syncVmCheats {
+    if (&runtime_cheats_state == NULL) return;
+    for (NSUInteger k = 0; k < _vmCheatIndices.count; k++) {
+        int idx = _vmCheatIndices[k].intValue;
+        int st = runtime_cheats_state(idx);
+        UISwitch *sw = _vmCheatSwitches[k];
+        UILabel *reasonLbl = _vmCheatReasons[k];
+        BOOL refused = (st & TOTK_CHEAT_REFUSED) != 0;
+        BOOL master  = (st & TOTK_CHEAT_MASTER) != 0;
+        sw.on = (!refused && (st & TOTK_CHEAT_ON) != 0);
+        sw.enabled = !refused && !master;
+        if (refused) sw.superview.alpha = 0.58;
+        NSString *reason = [self vmCheatReasonForIndex:idx state:st];
+        reasonLbl.text = reason;
+        reasonLbl.hidden = (reason.length == 0);
+        if (refused) reasonLbl.textColor = [UIColor colorWithRed:0.95 green:0.75 blue:0.45 alpha:0.9];
+    }
+}
+
+- (void)vmCheatChanged:(UISwitch *)sender {
+    if (&runtime_cheats_set != NULL) {
+        runtime_cheats_set((int)sender.tag, sender.isOn ? 1 : 0);
+    }
+    [self syncVmCheats];
+}
+#endif
 
 - (void)refreshTelemetry {
     int fps = fps_overlay_value();
@@ -644,6 +945,11 @@ static const int kQuickHudModes[] = {HUD_MODE_OFF, HUD_MODE_BARE, HUD_MODE_MINIM
     if (edr > 1.01f) line = [line stringByAppendingFormat:@" · HDR %.1fx", edr];
 #endif
     _telemetryLabel.text = line;
+#if defined(GAME_BOTW190) && !SHELL_PORT
+    [self syncBotw190Cheats];
+#elif !SHELL_PORT
+    [self syncVmCheats];
+#endif
 }
 
 #if !SHELL_PORT
@@ -652,6 +958,12 @@ static const int kQuickHudModes[] = {HUD_MODE_OFF, HUD_MODE_BARE, HUD_MODE_MINIM
     NSInteger idx = _fpsSeg.selectedSegmentIndex;
     if (idx < 0 || idx >= 4) return;
     quick_apply_fps(rates[idx]);
+}
+
+- (void)manageUsersTapped {
+    void (^cb)(void) = self.onManageUsers;
+    [self dismissTapped];
+    if (cb) cb();
 }
 
 - (void)screenshotTapped {
@@ -703,9 +1015,9 @@ static const int kQuickHudModes[] = {HUD_MODE_OFF, HUD_MODE_BARE, HUD_MODE_MINIM
     [NSNotificationCenter.defaultCenter postNotificationName:kQuickTouchChangedNotification object:nil];
 }
 
-- (void)stopTimer { [_timer invalidate]; _timer = nil; }
+- (void)stopTimer { [_timer invalidate]; _timer = nil; [self stopGamepadNav]; }
 - (void)dismissTapped { [self stopTimer]; if (self.onDismiss) self.onDismiss(); }
-- (void)dealloc { [_timer invalidate]; }
+- (void)dealloc { [_timer invalidate]; [_gamepadNav stop]; }
 @end
 
 @class TOTKGameController;
@@ -771,10 +1083,25 @@ static void apply_display_settings(void);   // below, next to the pane helpers i
         TOTKGameController *strongSelf = weakSelf;
         if (strongSelf && strongSelf.quickDrawer) [strongSelf toggleQuickSettings];
     };
+#if !SHELL_PORT
+    drawer.onManageUsers = ^{
+        TOTKGameController *strongSelf = weakSelf;
+        if (strongSelf) [strongSelf presentUserProfiles];
+    };
+#endif
     self.quickDrawer = drawer;
     [self.view addSubview:drawer];
+    [drawer startGamepadNav];
     [UIView animateWithDuration:0.18 animations:^{ drawer.alpha = 1; }];
 }
+#if !SHELL_PORT
+- (void)presentUserProfiles {
+    if (self.presentedViewController) return;
+    TOTKUserProfileViewController *vc = [TOTKUserProfileViewController new];
+    vc.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self presentViewController:vc animated:YES completion:nil];
+}
+#endif
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     static BOOL started; if (started) return; started = YES;
@@ -951,12 +1278,46 @@ __attribute__((unused)) static void contrib_settings_sync(NSString *contrib) {
        '{"TOTK_START_SCREEN":"0"}'. The Settings app's choices apply as they are (after PR #1174). */
     const char *screen = getenv("TOTK_START_SCREEN");
     if (screen && !strcmp(screen, "0")) start();
-    else [self.view addSubview:[[TOTKStartView alloc] initWithFrame:self.view.bounds onStart:start]];
+    else {
+        TOTKStartView *startView = [[TOTKStartView alloc] initWithFrame:self.view.bounds onStart:start];
+#if !SHELL_PORT
+        startView.onManageUsers = ^{ [weak presentUserProfiles]; };
+#endif
+        [self.view addSubview:startView];
+    }
 #endif
 }
 - (void)boot {
     BOOL zh = [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"];
     if (g_seed_pack) {   // shaders installed as a pack: unpack once, on screen, then start (not on the main thread: a long launch is killed)
+        NSString *spaceWarn = nil;
+        TOTKPreflightSpaceResult spaceRes = {0};
+        NSString *destParent = [g_seed_unpack_to stringByDeletingLastPathComponent];
+        if (!TOTKPreflightCheckSeedPackSpace(g_seed_pack, destParent, &spaceWarn, &spaceRes)) {
+            NSString *title = zh ? @"存储空间不足" : @"Not Enough Storage";
+            NSString *msg = spaceWarn ?: (zh ? @"可用存储空间不足，无法解压着色器包。请释放空间后再试。"
+                                             : @"Not enough free storage to unpack the shader pack. Free up space and try again.");
+            fprintf(stderr, "[totk] preflight: insufficient storage for shader pack (pack=%llu req=%llu avail=%llu)\n",
+                    (unsigned long long)spaceRes.packBytes,
+                    (unsigned long long)spaceRes.requiredBytes,
+                    (unsigned long long)spaceRes.availableBytes);
+            runtime_boot_status(title.UTF8String, msg.UTF8String);
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+                                                                           message:msg
+                                                                    preferredStyle:UIAlertControllerStyleAlert];
+            __weak TOTKGameController *weakSelf = self;
+            [alert addAction:[UIAlertAction actionWithTitle:(zh ? @"重试" : @"Retry")
+                                                      style:UIAlertActionStyleDefault
+                                                    handler:^(UIAlertAction *a) {
+                (void)a;
+                [weakSelf boot];
+            }]];
+            [alert addAction:[UIAlertAction actionWithTitle:(zh ? @"好" : @"OK")
+                                                      style:UIAlertActionStyleCancel
+                                                    handler:nil]];
+            [self presentViewController:alert animated:YES completion:nil];
+            return;
+        }
         static const char *stage_zh = "正在准备着色器（更新后只做一次）", *stage_en = "Preparing the shaders (once after an update)";
         const char *stage = zh ? stage_zh : stage_en;
         runtime_boot_progress(stage, 0, 0);
@@ -978,6 +1339,35 @@ __attribute__((unused)) static void contrib_settings_sync(NSString *contrib) {
 }
 - (void)startGame {
     cloud_folder_apply();   // before the game thread: fs_host.c init reads TOTK_CLOUD_SAVE_FOLDER
+#if defined(GAME_BOTW190) && !SHELL_PORT
+    {
+        /* Forward saved BotW 1.9.0 RX-safe cheats after the start/advanced screen finishes;
+           overwrite=0 preserves any devicectl launch env TOTK_BOTW_CHEATS. */
+        NSString *savedCheats = [NSUserDefaults.standardUserDefaults stringForKey:@"TOTK_BOTW_CHEATS"];
+        if (savedCheats.length && savedCheats.length < 64) {
+            setenv("TOTK_BOTW_CHEATS", savedCheats.UTF8String, 0);
+        }
+    }
+#endif
+#if !SHELL_PORT && !defined(GAME_DKB) && !defined(GAME_POKOPIA)
+    {
+        /* Sync Settings.bundle TOTK_MOUSE (or launch env TOTK_MOUSE) into gamepad.m's mouse mode. */
+        const char *mouseEnv = getenv("TOTK_MOUSE");
+        int mouseOn = (mouseEnv && *mouseEnv)
+            ? (strcmp(mouseEnv, "0") != 0)
+            : ([NSUserDefaults.standardUserDefaults boolForKey:@"TOTK_MOUSE"] ? 1 : 0);
+        if (mouseOn) {
+            runtime_mouse_set(1);
+        } else {
+            NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+            NSString *mouseTxt = [docs stringByAppendingPathComponent:@"mouse.txt"];
+            if ([NSFileManager.defaultManager fileExistsAtPath:mouseTxt]) {
+                [@"off\n" writeToFile:mouseTxt atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            }
+            runtime_mouse_set(0);
+        }
+    }
+#endif
     /* Playback category (PR #97): plays with the ring / silent switch off and routes to the speaker. Without an active
        session the game's CoreAudio output stays on a null sink on iOS 27 ("no device sink in use"); activating it in
        didFinishLaunching blocked the main thread before the log file was opened. Interruptions: audio_observe. */
@@ -1303,6 +1693,9 @@ static void apply_settings(void) {
     else { [fm removeItemAtPath:log error:nil]; if (freopen("/dev/null","w",stderr)) setvbuf(stderr,NULL,_IOFBF,1<<16); }
     outputResolutionFromEnvironment=getenv("TOTK_OUTPUT_RES")!=NULL;
     presentHzFromEnvironment=getenv("DM_PRESENT_HZ")!=NULL;
+#if defined(GAME_BOTW190) && !SHELL_PORT
+    g_botw190_cheats_env_locked = getenv("TOTK_BOTW_CHEATS") != NULL;
+#endif
     apply_settings();
     setenv("TOTK_ROMFS",[res stringByAppendingPathComponent:@"romfs"].fileSystemRepresentation,1);
     setenv("TOTK_GAME_DATA",[res stringByAppendingPathComponent:@"game-data"].fileSystemRepresentation,1);   // runtime/game_data.h
@@ -1381,6 +1774,27 @@ static void apply_settings(void) {
     setenv("TOTK_CONTROLS",[docs stringByAppendingPathComponent:@"controls.txt"].fileSystemRepresentation,0);
     setenv("TOTK_GAME_SLOT_DIR",[docs stringByAppendingPathComponent:@"game-slot"].fileSystemRepresentation,1);
     setenv("TOTK_ROMFS_PROOF_DIR",docs.fileSystemRepresentation,1);   // hash the 17 GB RomFS once, not on every launch
+#if !SHELL_PORT
+    /* Auto-discover Documents/mods/manifest.tsv when TOTK_IOS_MODS is enabled (default YES) and
+       TOTK_ROMFS_MODS is not explicitly set in the launch environment; preserves TOTK_ROMFS_VERIFY=full. */
+    if (!getenv("TOTK_ROMFS_MODS")) {
+        const char *iosModsEnv = getenv("TOTK_IOS_MODS");
+        id iosModsSaved = [NSUserDefaults.standardUserDefaults objectForKey:@"TOTK_IOS_MODS"];
+        BOOL modsEnabled = (iosModsEnv && *iosModsEnv)
+            ? (strcmp(iosModsEnv, "0") != 0)
+            : (iosModsSaved ? [iosModsSaved boolValue] : YES);
+        if (modsEnabled) {
+            NSString *modsDir = [docs stringByAppendingPathComponent:@"mods"];
+            NSString *modsManifest = [modsDir stringByAppendingPathComponent:@"manifest.tsv"];
+            BOOL manifestIsDir = NO;
+            if ([fm fileExistsAtPath:modsManifest isDirectory:&manifestIsDir] && !manifestIsDir) {
+                setenv("TOTK_ROMFS_MODS", modsDir.fileSystemRepresentation, 0);
+                setenv("TOTK_ROMFS_PROOF_DIR", docs.fileSystemRepresentation, 0);
+                fprintf(stderr, "[totk] mods: auto-discovered %s\n", modsManifest.fileSystemRepresentation);
+            }
+        }
+    }
+#endif
     for (NSString *name in @[@"TOTK_GPU_ALLOW_SUBMIT",@"TOTK_GPU_WIDEN",@"TOTK_GPU_BLOCKRT",@"TOTK_GPU_MIDCLEAR"]) setenv(name.UTF8String,"1",1);
     setenv("TOTK_SLOT_OWNER","user",0); setenv("TOTK_SLOT_PURPOSE","player",0);
     /* Settings › Controller rumble / Controller gyro: the runtime reads TOTK_RUMBLE / TOTK_GYRO (runtime/feedback_settings.h,

@@ -367,6 +367,20 @@
 			<string>PSToggleSwitchSpecifier</string>
 		</dict>
 		<dict>
+			<key>DefaultValue</key>
+			<false/>
+			<key>FooterText</key>
+			<string>使用外接鼠标或触控板控制视角与攻击（仅 iPadOS）。重新启动游戏后生效 · Use an external mouse or trackpad for camera look and attacks (iPadOS). Takes effect after relaunching</string>
+			<key>Key</key>
+			<string>TOTK_MOUSE</string>
+			<key>TOTKApp</key>
+			<string>zelda_hdr</string>
+			<key>Title</key>
+			<string>鼠标模式 · Mouse mode</string>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+		</dict>
+		<dict>
 			<key>FooterText</key>
 			<string>重启游戏后生效 · takes effect after relaunching</string>
 			<key>Title</key>
@@ -463,6 +477,28 @@
 			<string>TOTK_CLOUD_SAVE_STOP</string>
 			<key>Title</key>
 			<string>停止同步 · Stop syncing</string>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+		</dict>
+		<dict>
+			<key>FooterText</key>
+			<string>自动加载“文件 › 我的 iPhone / iPad › 本游戏 › mods”中带有 manifest.tsv 的 RomFS 模组。重新启动游戏后生效 · Automatically loads RomFS mods from Files › On My iPhone/iPad › this app › mods when manifest.tsv is present. Takes effect after relaunching the game</string>
+			<key>TOTKApp</key>
+			<string>zelda_hdr</string>
+			<key>Title</key>
+			<string>模组 · Mods</string>
+			<key>Type</key>
+			<string>PSGroupSpecifier</string>
+		</dict>
+		<dict>
+			<key>DefaultValue</key>
+			<true/>
+			<key>Key</key>
+			<string>TOTK_IOS_MODS</string>
+			<key>TOTKApp</key>
+			<string>zelda_hdr</string>
+			<key>Title</key>
+			<string>启用本地模组 · Enable local mods</string>
 			<key>Type</key>
 			<string>PSToggleSwitchSpecifier</string>
 		</dict>

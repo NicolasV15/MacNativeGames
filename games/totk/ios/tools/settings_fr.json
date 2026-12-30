@@ -107,5 +107,10 @@
   "Button layout": "Disposition des boutons",
   "Default": "Standard",
   "Compact": "Compact",
-  "Edge": "Bord"
+  "Edge": "Bord",
+  "Mouse mode": "Mode souris",
+  "Use an external mouse or trackpad for camera look and attacks (iPadOS). Takes effect after relaunching": "Utiliser une souris ou un trackpad externe pour la caméra et les attaques (iPadOS). Prend effet au prochain lancement",
+  "Mods": "Mods",
+  "Enable local mods": "Activer les mods locaux",
+  "Automatically loads RomFS mods from Files › On My iPhone/iPad › this app › mods when manifest.tsv is present. Takes effect after relaunching the game": "Charge automatiquement les mods RomFS depuis Fichiers › Sur mon iPhone/iPad › cette app › mods lorsque manifest.tsv est présent. Prend effet au prochain lancement du jeu"
 }

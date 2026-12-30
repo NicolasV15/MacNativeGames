@@ -410,7 +410,7 @@ class Advanced(unittest.TestCase):
     def test_device_and_game_rows(self):
         aspect = self.view.index('_aspect = ')
         guard = self.view[self.view.rindex('#if', 0, aspect) - 1:aspect]
-        self.assertIn('!defined(GAME_BOTW)', guard, 'no aspect row for Breath of the Wild')
+        self.assertNotIn('!defined(GAME_BOTW)', guard, 'Breath of the Wild now exposes the aspect row')
         self.assertIn('!SHELL_PORT', guard, 'nor for the ports (port_features.h: no aspect patch of ours)')
         self.assertIn('UIScrollView', self.view)
 
