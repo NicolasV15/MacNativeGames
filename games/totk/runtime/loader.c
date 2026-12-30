@@ -121,6 +121,11 @@ uint8_t *runtime_module_base(const char *name){
  for(unsigned i=0;i<n;i++)if(modules[i].name&&!strcmp(modules[i].name,name))return __atomic_load_n(&modules[i].base,__ATOMIC_ACQUIRE);
  return NULL;
 }
+const Module *runtime_main_module(void){
+ unsigned n=__atomic_load_n(&module_count,__ATOMIC_ACQUIRE);
+ for(unsigned i=0;i<n;i++)if(modules[i].name&&!strcmp(modules[i].name,"main"))return &modules[i];
+ return NULL;
+}
 int runtime_modules_ready(void){return __atomic_load_n(&modules_ready,__ATOMIC_ACQUIRE);}
 /* Is pc in a module's original code (not in the patch area, where rewritten windows and gates are)? Called from a signal
    handler (threads.c, asynchronous preemption, both games): only reads the module table. */
@@ -884,8 +889,8 @@ int main(int argc,char **argv) {
  for(unsigned i=0;i<NM;i++){seal(&modules[i]);check_permissions(&modules[i]);}
  __atomic_store_n(&modules_ready,1,__ATOMIC_RELEASE);
  runtime_feedback_modules_ready();
-#if (defined(GAME_TOTK) || defined(GAME_BOTW) || defined(GAME_TOTK2) || defined(GAME_BOTW2)) && !TARGET_OS_IPHONE
- if(!strcmp(argv[2],"boot"))runtime_cheats_start();   /* cheats.c: the cheat file of this build, its thread */
+#if defined(GAME_TOTK) || defined(GAME_BOTW) || defined(GAME_TOTK2) || defined(GAME_BOTW2)
+ if(!strcmp(argv[2],"boot"))runtime_cheats_start();   /* cheats.c: the cheat file of this build, its thread (iOS: data-only safe mode) */
 #endif
 #if (defined(TOTK_GAME_V143) || defined(GAME_TOTK2)) && !TARGET_OS_IPHONE
  if(!strcmp(argv[2],"probe-quest-fov")){extern void runtime_totk_projection_probe(void);runtime_totk_projection_probe();return 0;}
