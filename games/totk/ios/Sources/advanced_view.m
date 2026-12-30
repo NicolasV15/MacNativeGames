@@ -5,12 +5,48 @@
 #include "port_features.h"
 #include "totk_ui_lang.h"
 #include "fps_overlay.h"   /* the overlay modes (shared), as the Mac panel's "性能信息" row */
+#include <stdlib.h>
+#if defined(GAME_BOTW190) && !SHELL_PORT
+#include "botw190_ios_cheats.h"
+#endif
 #if !SHELL_PORT && !TARGET_OS_VISION
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #endif
 
 static NSString *T(NSString *z, NSString *e) { return totk_ui_zh() ? z : e; }
+static const uint64_t kLowRamWarnMaxBytes = 4800ULL << 20;   /* 4800 MiB: 4 GB iPhone/iPad tier */
+static BOOL adv_is_low_ram_bytes(uint64_t bytes) { return bytes > 0 && bytes <= kLowRamWarnMaxBytes; }
+static BOOL adv_is_heavy_picture(const pp_picture *p, pp_game g) {
+    if (!p) return NO;
+    unsigned eff = pp_scene_effective(p, g);
+    return p->mode == PP_DOCKED || eff >= 1920 || (eff >= 1600 && p->taa != 0);
+}
+#if defined(GAME_BOTW190) && !SHELL_PORT
+static NSString *botw190_cheats_format(uint32_t mask) {
+    (void)botw190_ios_cheat_sites;   /* table used by game_patches_botw.c */
+    NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithCapacity:4];
+    if (mask & BOTW190_IOS_CHEAT_DURABILITY) [parts addObject:@"durability"];
+    if (mask & BOTW190_IOS_CHEAT_INVINCIBLE) [parts addObject:@"invincible"];
+    if (mask & BOTW190_IOS_CHEAT_STAMINA)    [parts addObject:@"stamina"];
+    if (mask & BOTW190_IOS_CHEAT_ARROWS)     [parts addObject:@"arrows"];
+    return [parts componentsJoinedByString:@","];
+}
+static uint32_t botw190_cheats_resolve(const char *env_val, const char *defaults_val, BOOL *env_override, BOOL *env_bad) {
+    uint32_t mask = 0u;
+    int bad = 0;
+    if (env_val != NULL) {
+        botw190_ios_cheats_parse_env(env_val, &mask, &bad);
+        if (env_override) *env_override = YES;
+        if (env_bad) *env_bad = (bad != 0);
+        return mask;
+    }
+    botw190_ios_cheats_parse_env(defaults_val, &mask, &bad);
+    if (env_override) *env_override = NO;
+    if (env_bad) *env_bad = NO;
+    return mask;
+}
+#endif
 #if defined(GAME_TOTK2) || defined(GAME_BOTW2)
 static const unsigned SCENE_WIDTHS[] = {0, 2560, 1920, 1600, 1280, 960, 800, 640};   /* 0: automatic */
 #else
@@ -67,7 +103,16 @@ static const unsigned SCENE_COUNT = sizeof SCENE_WIDTHS / sizeof *SCENE_WIDTHS;
     UISegmentedControl *_mode, *_fps, *_aspect;
 #if !SHELL_PORT
     UISegmentedControl *_mfxInterp;
+    UIButton *_manageUsers;
+    NSArray<UIView *> *_baseControls;
 #endif
+#if defined(GAME_BOTW190) && !SHELL_PORT
+    UISwitch *_cheatDurability, *_cheatInvincible, *_cheatStamina, *_cheatArrows;
+    uint32_t _cheatMask;
+    BOOL _cheatEnvOverride, _cheatEnvBad;
+#endif
+    UIView *_ramWarningBanner;
+    UILabel *_ramWarningLabel;
     UIButton *_scene, *_metalfx, *_hud, *_play;
     UISwitch *_taa;
     NSMutableDictionary<NSValue *, UILabel *> *_effects;   // control -> the line under it
@@ -78,8 +123,18 @@ static const unsigned SCENE_COUNT = sizeof SCENE_WIDTHS / sizeof *SCENE_WIDTHS;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame onBack:(void (^)(void))onBack onStart:(void (^)(void))onStart {
+#if !SHELL_PORT
+    return [self initWithFrame:frame onBack:onBack onStart:onStart onManageUsers:nil];
+}
+
+- (instancetype)initWithFrame:(CGRect)frame onBack:(void (^)(void))onBack onStart:(void (^)(void))onStart
+                onManageUsers:(void (^)(void))onManageUsers {
+#endif
     if (!(self = [super initWithFrame:frame])) return nil;
     _onBack = [onBack copy]; _onStart = [onStart copy];
+#if !SHELL_PORT
+    _onManageUsers = [onManageUsers copy];
+#endif
     _pic = totk_current_picture(NULL, &_mfx);
     _held = YES;   // the press that opened this screen is still down: wait for every button to be let go first
     _effects = [NSMutableDictionary dictionary];
@@ -112,6 +167,8 @@ static const unsigned SCENE_COUNT = sizeof SCENE_WIDTHS / sizeof *SCENE_WIDTHS;
 #endif
     NSMutableArray<UIView *> *rows = [NSMutableArray arrayWithObject:bar];
     NSMutableArray<UIView *> *controls = [NSMutableArray array];
+    _ramWarningBanner = [self makeRamWarningBanner];
+    [rows addObject:_ramWarningBanner];
     [self add:T(@"模式", @"Mode") control:_mode rows:rows controls:controls];
 #if !SHELL_PORT   // a port draws its own scene and has no edge smoothing of ours (port_features.h)
 #if defined(GAME_TOTK2) || defined(GAME_BOTW2)
@@ -133,7 +190,7 @@ static const unsigned SCENE_COUNT = sizeof SCENE_WIDTHS / sizeof *SCENE_WIDTHS;
         [self add:T(@"MetalFX 补帧", @"MetalFX interp") control:_mfxInterp rows:rows controls:controls];
     }
 #endif
-#if !defined(GAME_BOTW) && !SHELL_PORT   // Breath of the Wild's aspect key means ultrawide (a separate change); the ports have none
+#if !SHELL_PORT   // Zelda (TotK, BotW, NS2 Zelda) aspect toggle; ports have none (port_features.h)
     _aspect = [self segments:@[T(@"填满", @"Fill"), @"16:9"] action:@selector(aspectChanged)];
     [self add:T(@"画面比例", @"Aspect ratio") control:_aspect rows:rows controls:controls];
 #endif
@@ -142,13 +199,43 @@ static const unsigned SCENE_COUNT = sizeof SCENE_WIDTHS / sizeof *SCENE_WIDTHS;
        pane keeps them (TOTK_HUD_MODE, which the app hands over at start; fps_overlay.c) and in force at once. */
     _hud = [self menuButton];
     [self add:T(@"性能信息", @"Overlay") control:_hud rows:rows controls:controls];
+#if defined(GAME_BOTW190) && !SHELL_PORT
+    _cheatDurability = [UISwitch new];
+    _cheatInvincible = [UISwitch new];
+    _cheatStamina    = [UISwitch new];
+    _cheatArrows     = [UISwitch new];
+    for (UISwitch *sw in @[_cheatDurability, _cheatInvincible, _cheatStamina, _cheatArrows])
+        [sw addTarget:self action:@selector(cheatChanged) forControlEvents:UIControlEventValueChanged];
+    const char *cheatEnv = getenv("TOTK_BOTW_CHEATS");
+    NSString *cheatSaved = [NSUserDefaults.standardUserDefaults stringForKey:@"TOTK_BOTW_CHEATS"];
+    _cheatMask = botw190_cheats_resolve(cheatEnv, cheatSaved.UTF8String, &_cheatEnvOverride, &_cheatEnvBad);
+    [self add:T(@"装备不磨损", @"Equipment durability") control:_cheatDurability rows:rows controls:controls];
+    [self add:T(@"无敌（含冰水）", @"Invincible incl. cold water") control:_cheatInvincible rows:rows controls:controls];
+    [self add:T(@"无限精力", @"Infinite stamina") control:_cheatStamina rows:rows controls:controls];
+    [self add:T(@"无限箭矢", @"Infinite arrows") control:_cheatArrows rows:rows controls:controls];
+#endif
+#if !SHELL_PORT
+    UIButtonConfiguration *uc = [UIButtonConfiguration plainButtonConfiguration];
+    uc.title = T(@"用户管理 ›", @"Manage Users ›");
+    uc.baseForegroundColor = [UIColor colorWithRed:0.45 green:0.75 blue:1.0 alpha:1];
+    _manageUsers = [UIButton buttonWithConfiguration:uc primaryAction:[UIAction actionWithHandler:^(UIAction *a) { (void)a; [me manageUsers]; }]];
+    _manageUsers.accessibilityLabel = T(@"用户管理", @"Manage Users");
+    _manageUsers.hidden = (_onManageUsers == nil);
+    [rows addObject:_manageUsers];
+#endif
     UIButtonConfiguration *pc = [UIButtonConfiguration filledButtonConfiguration];
     pc.title = T(@"开始游戏", @"Play"); pc.image = [UIImage systemImageNamed:@"play.fill"]; pc.imagePadding = 8;
     pc.baseBackgroundColor = [UIColor colorWithRed:0.10 green:0.63 blue:1.0 alpha:1]; pc.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
     pc.contentInsets = NSDirectionalEdgeInsetsMake(14, 40, 14, 40);
     _play = [UIButton buttonWithConfiguration:pc primaryAction:[UIAction actionWithHandler:^(UIAction *a) { (void)a; [me play]; }]];
-    [rows addObject:_play]; [controls addObject:_play];
+    [rows addObject:_play];
+#if !SHELL_PORT
+    _baseControls = [controls copy];
+    [self rebuildControlsKeepingFocus:NO];
+#else
+    [controls addObject:_play];
     _controls = controls; _row = (NSInteger)controls.count - 1;
+#endif
 
     UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:rows];
     stack.axis = UILayoutConstraintAxisVertical; stack.alignment = UIStackViewAlignmentFill; stack.spacing = 14;
@@ -183,6 +270,55 @@ static const unsigned SCENE_COUNT = sizeof SCENE_WIDTHS / sizeof *SCENE_WIDTHS;
     b.showsMenuAsPrimaryAction = YES; b.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     return b;
 }
+- (UIView *)makeRamWarningBanner {
+    UIView *box = [UIView new];
+    box.backgroundColor = [UIColor colorWithRed:0.35 green:0.24 blue:0.06 alpha:0.45];
+    box.layer.cornerRadius = 10;
+    box.layer.borderWidth = 1;
+    box.layer.borderColor = [UIColor colorWithRed:1.0 green:0.78 blue:0.35 alpha:0.45].CGColor;
+    box.hidden = YES;
+    _ramWarningLabel = [UILabel new];
+    _ramWarningLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    _ramWarningLabel.textColor = [UIColor colorWithRed:1.0 green:0.86 blue:0.52 alpha:1];
+    _ramWarningLabel.numberOfLines = 0;
+    _ramWarningLabel.text = T(@"提示：当前设备内存约 4 GB，1080p / 1600×900+TAA / 2K 等高画质更容易触发内存压力或闪退；建议优先使用「性能」或 720p（仍可直接开始）。",
+                              @"Tip: This device has ≤4 GB RAM. Heavy presets (1080p / 1600×900+TAA / 2K) may cause memory pressure or crashes; Performance or 720p is recommended (you can still Play).");
+    _ramWarningLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [box addSubview:_ramWarningLabel];
+    [NSLayoutConstraint activateConstraints:@[
+        [_ramWarningLabel.topAnchor constraintEqualToAnchor:box.topAnchor constant:8],
+        [_ramWarningLabel.bottomAnchor constraintEqualToAnchor:box.bottomAnchor constant:-8],
+        [_ramWarningLabel.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:12],
+        [_ramWarningLabel.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-12]]];
+    return box;
+}
+- (void)updateRamWarning {
+    BOOL warn = adv_is_low_ram_bytes(NSProcessInfo.processInfo.physicalMemory) && adv_is_heavy_picture(&_pic, PP_THIS_GAME);
+    _ramWarningBanner.hidden = !warn;
+}
+#if !SHELL_PORT
+- (void)setOnManageUsers:(void (^)(void))onManageUsers {
+    _onManageUsers = [onManageUsers copy];
+    if (_manageUsers) {
+        _manageUsers.hidden = (_onManageUsers == nil);
+        [self rebuildControlsKeepingFocus:YES];
+    }
+}
+- (void)rebuildControlsKeepingFocus:(BOOL)keepFocus {
+    UIView *focused = (keepFocus && _row >= 0 && _row < (NSInteger)_controls.count) ? _controls[_row] : nil;
+    NSMutableArray<UIView *> *list = [_baseControls mutableCopy];
+    if (_manageUsers && _onManageUsers != nil) [list addObject:_manageUsers];
+    if (_play) [list addObject:_play];
+    _controls = list;
+    NSUInteger idx = focused ? [_controls indexOfObjectIdenticalTo:focused] : NSNotFound;
+    _row = idx != NSNotFound ? (NSInteger)idx : (NSInteger)_controls.count - 1;
+    if (keepFocus) [self focus];
+}
+- (void)manageUsers {
+    void (^cb)(void) = _onManageUsers;
+    if (cb) cb();
+}
+#endif
 /* A row: its label and control, then the line saying what the choice does. */
 - (void)add:(NSString *)label control:(UIView *)control rows:(NSMutableArray *)rows controls:(NSMutableArray *)controls {
     UILabel *l = [UILabel new];
@@ -318,6 +454,30 @@ static NSString *metalfx_title(pp_metalfx m) {
                 @"MetalFX frame interpolation off. Enabling it automatically activates 120 Hz ProMotion.")];
     }
 #endif
+#if defined(GAME_BOTW190) && !SHELL_PORT
+    _cheatDurability.on = (_cheatMask & BOTW190_IOS_CHEAT_DURABILITY) != 0;
+    _cheatInvincible.on = (_cheatMask & BOTW190_IOS_CHEAT_INVINCIBLE) != 0;
+    _cheatStamina.on    = (_cheatMask & BOTW190_IOS_CHEAT_STAMINA) != 0;
+    _cheatArrows.on     = (_cheatMask & BOTW190_IOS_CHEAT_ARROWS) != 0;
+    for (UISwitch *sw in @[_cheatDurability, _cheatInvincible, _cheatStamina, _cheatArrows])
+        sw.enabled = !_cheatEnvOverride;
+    NSString *cheatSuffix = !_cheatEnvOverride ? @""
+        : _cheatEnvBad ? T(@"（启动环境变量 TOTK_BOTW_CHEATS 无效，已全部关闭）", @" (launch env TOTK_BOTW_CHEATS invalid; all off)")
+        : T(@"（已被启动环境变量 TOTK_BOTW_CHEATS 覆盖）", @" (overridden by launch env TOTK_BOTW_CHEATS)");
+    [self effect:_cheatDurability text:[T(@"武器、弓箭与盾牌不消耗耐久（BotW 1.9.0 内置，不改代码页）。",
+                                          @"Weapons, bows, and shields never lose durability (BotW 1.9.0 built-in, RX-safe).")
+                                        stringByAppendingString:cheatSuffix]];
+    [self effect:_cheatInvincible text:[T(@"免受伤害与冰水掉血（BotW 1.9.0 内置，不改代码页）。",
+                                          @"Prevents damage including cold water drain (BotW 1.9.0 built-in, RX-safe).")
+                                        stringByAppendingString:cheatSuffix]];
+    [self effect:_cheatStamina    text:[T(@"奔跑、攀爬与滑翔不消耗精力（BotW 1.9.0 内置，不改代码页）。",
+                                          @"Running, climbing, and gliding do not drain stamina (BotW 1.9.0 built-in, RX-safe).")
+                                        stringByAppendingString:cheatSuffix]];
+    [self effect:_cheatArrows     text:[T(@"射箭时不消耗箭矢数量（BotW 1.9.0 内置，不改代码页）。",
+                                          @"Shooting arrows does not consume arrow count (BotW 1.9.0 built-in, RX-safe).")
+                                        stringByAppendingString:cheatSuffix]];
+#endif
+    [self updateRamWarning];
 }
 - (void)setHud:(int)mode {
     fps_overlay_set_hud_mode(mode);
@@ -353,6 +513,19 @@ static NSString *metalfx_title(pp_metalfx m) {
     totk_choose_metalfx(m);   // its own setting: the profile stays
     [self show];
 }
+#if defined(GAME_BOTW190) && !SHELL_PORT
+- (void)cheatChanged {
+    if (_cheatEnvOverride) { [self show]; return; }
+    uint32_t mask = 0u;
+    if (_cheatDurability.on) mask |= BOTW190_IOS_CHEAT_DURABILITY;
+    if (_cheatInvincible.on) mask |= BOTW190_IOS_CHEAT_INVINCIBLE;
+    if (_cheatStamina.on)    mask |= BOTW190_IOS_CHEAT_STAMINA;
+    if (_cheatArrows.on)     mask |= BOTW190_IOS_CHEAT_ARROWS;
+    _cheatMask = mask;
+    [NSUserDefaults.standardUserDefaults setObject:botw190_cheats_format(mask) forKey:@"TOTK_BOTW_CHEATS"];
+    [self show];
+}
+#endif
 
 - (void)finish { [_poll invalidate]; _poll = nil; }
 - (void)back { [self finish]; void (^go)(void) = _onBack; _onBack = nil; if (go) go(); }
@@ -385,8 +558,13 @@ static NSString *metalfx_title(pp_metalfx m) {
 #endif
         [self setMetalfx:(pp_metalfx)n];
     } else if ([at isKindOfClass:UISwitch.class]) {
-        UISwitch *s = (UISwitch *)at; s.on = d > 0;
+        UISwitch *s = (UISwitch *)at;
+        if (!s.enabled) return;
+        s.on = d > 0;
         if (s == _taa) [self taaChanged];
+#if defined(GAME_BOTW190) && !SHELL_PORT
+        else if (s == _cheatDurability || s == _cheatInvincible || s == _cheatStamina || s == _cheatArrows) [self cheatChanged];
+#endif
     } else if ([at isKindOfClass:UISegmentedControl.class]) {
         UISegmentedControl *s = (UISegmentedControl *)at;
         s.selectedSegmentIndex = MAX(0, MIN((NSInteger)s.numberOfSegments - 1, s.selectedSegmentIndex + d));
@@ -410,6 +588,9 @@ static NSString *metalfx_title(pp_metalfx m) {
     else if (down) _row = MIN(last, _row + 1);
     else if ((left || right) && _row < last) [self step:_controls[_row] by:right ? 1 : -1];
     else if (confirm && _row == last) { [self play]; return; }
+#if !SHELL_PORT
+    else if (confirm && _manageUsers && _controls[_row] == _manageUsers) { [self manageUsers]; return; }
+#endif
     else if (confirm) _row = last;
     [self focus];
 }

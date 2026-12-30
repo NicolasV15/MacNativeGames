@@ -8,12 +8,25 @@
 
 static BOOL zh(void) { return totk_ui_zh(); }   // the language of the host's other text (boot screen, overlays; TOTK_UI_LANG overrides)
 static NSString *T(NSString *z, NSString *e) { return zh() ? z : e; }
+static const uint64_t kLowRamWarnMaxBytes = 4800ULL << 20;   /* 4800 MiB: 4 GB iPhone/iPad tier */
+static BOOL start_is_low_ram_bytes(uint64_t bytes) { return bytes > 0 && bytes <= kLowRamWarnMaxBytes; }
+static BOOL start_is_heavy_picture(const pp_picture *p, pp_game g) {
+    if (!p) return NO;
+    unsigned eff = pp_scene_effective(p, g);
+    return p->mode == PP_DOCKED || eff >= 1920 || (eff >= 1600 && p->taa != 0);
+}
 
 @implementation TOTKStartView {
     void (^_onStart)(void);
     UISegmentedControl *_picture, *_fps;
     UISegmentedControl *_profile, *_metalfx;   // Tears of the Kingdom / Breath of the Wild: the picture profile and MetalFX
     UIButton *_start, *_advanced;
+#if !SHELL_PORT
+    UIButton *_manageUsers;
+    NSArray<UIView *> *_baseControls;
+#endif
+    UIView *_ramWarningBanner;
+    UILabel *_ramWarningLabel;
     UILabel *_profileNote;   // what the chosen profile does
     TOTKAdvancedView *_advancedView;   // open over this screen; this screen's controller polling waits meanwhile
     pp_metalfx _lastMfxOn;   // what "On" saves: the last On value (Scene, or Scene + screen from Advanced)
@@ -29,8 +42,18 @@ static NSString *T(NSString *z, NSString *e) { return zh() ? z : e; }
 }
 
 - (instancetype)initWithFrame:(CGRect)frame onStart:(void (^)(void))onStart {
+#if !SHELL_PORT
+    return [self initWithFrame:frame onStart:onStart onManageUsers:nil];
+}
+
+- (instancetype)initWithFrame:(CGRect)frame onStart:(void (^)(void))onStart
+                onManageUsers:(void (^)(void))onManageUsers {
+#endif
     if (!(self = [super initWithFrame:frame])) return nil;
     _onStart = [onStart copy];
+#if !SHELL_PORT
+    _onManageUsers = [onManageUsers copy];
+#endif
     self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     CAGradientLayer *bg = [CAGradientLayer layer];
     bg.colors = @[(id)[UIColor colorWithRed:0.10 green:0.11 blue:0.15 alpha:1].CGColor, (id)[UIColor colorWithRed:0.04 green:0.05 blue:0.07 alpha:1].CGColor];
@@ -135,6 +158,17 @@ static NSString *T(NSString *z, NSString *e) { return zh() ? z : e; }
     note.numberOfLines = 0; note.textAlignment = NSTextAlignmentCenter;
     [note.widthAnchor constraintLessThanOrEqualToConstant:520].active = YES;
 
+    _ramWarningBanner = [self makeRamWarningBanner];
+#if !SHELL_PORT
+    UIButtonConfiguration *uc = [UIButtonConfiguration plainButtonConfiguration];
+    uc.title = T(@"用户管理 ›", @"Manage Users ›");
+    uc.baseForegroundColor = [UIColor colorWithRed:0.45 green:0.75 blue:1.0 alpha:1];
+    __weak TOTKStartView *weakSelf = self;
+    _manageUsers = [UIButton buttonWithConfiguration:uc primaryAction:[UIAction actionWithHandler:^(UIAction *a) { (void)a; [weakSelf manageUsers]; }]];
+    _manageUsers.accessibilityLabel = T(@"用户管理", @"Manage Users");
+    _manageUsers.hidden = (_onManageUsers == nil);
+#endif
+
     UIButtonConfiguration *cfg = [UIButtonConfiguration filledButtonConfiguration];
     cfg.title = T(@"开始游戏", @"Play"); cfg.image = [UIImage systemImageNamed:@"play.fill"]; cfg.imagePadding = 8;
     cfg.baseBackgroundColor = [UIColor colorWithRed:0.10 green:0.63 blue:1.0 alpha:1]; cfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
@@ -146,10 +180,20 @@ static NSString *T(NSString *z, NSString *e) { return zh() ? z : e; }
     /* The icon only on an iPad: on an iPhone in landscape the rows did not fit with it (user 2026-11-01). */
     NSMutableArray<UIView *> *rows = [NSMutableArray arrayWithObject:title];
     if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) [rows insertObject:icon atIndex:0];
-    if (_hasProfiles) [rows addObjectsFromArray:@[profileRow, _profileNote, metalfxRow, mfxNote, _advanced, _start]];
-    else [rows addObjectsFromArray:_hasPicture ? @[pictureRow, fpsRow, note, _start] : @[fpsRow, _start]];
+    if (_hasProfiles) [rows addObjectsFromArray:@[profileRow, _profileNote, _ramWarningBanner, metalfxRow, mfxNote, _advanced]];
+    else [rows addObjectsFromArray:_hasPicture ? @[pictureRow, fpsRow, note, _ramWarningBanner] : @[fpsRow, _ramWarningBanner]];
+#if !SHELL_PORT
+    [rows addObject:_manageUsers];
+#endif
+    [rows addObject:_start];
+#if !SHELL_PORT
+    _baseControls = _hasProfiles ? @[_profile, _metalfx, _advanced] : _hasPicture ? @[_picture, _fps] : @[_fps];
+    [self rebuildControlsKeepingFocus:NO];
+#else
     _controls = _hasProfiles ? @[_profile, _metalfx, _advanced, _start] : _hasPicture ? @[_picture, _fps, _start] : @[_fps, _start];
     _row = (NSInteger)_controls.count - 1;   // the focus starts on Play
+#endif
+    [self updateRamWarning];
     UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:rows];
     stack.axis = UILayoutConstraintAxisVertical; stack.alignment = UIStackViewAlignmentCenter; stack.spacing = 18;
     [stack setCustomSpacing:28 afterView:title];
@@ -210,6 +254,76 @@ static NSString *T(NSString *z, NSString *e) { return zh() ? z : e; }
     return image ?: [UIImage imageNamed:@"AppIcon"] ?: [UIImage systemImageNamed:@"gamecontroller.fill"];
 }
 
+- (UIView *)makeRamWarningBanner {
+    UIView *box = [UIView new];
+    box.backgroundColor = [UIColor colorWithRed:0.35 green:0.24 blue:0.06 alpha:0.45];
+    box.layer.cornerRadius = 10;
+    box.layer.borderWidth = 1;
+    box.layer.borderColor = [UIColor colorWithRed:1.0 green:0.78 blue:0.35 alpha:0.45].CGColor;
+    box.hidden = YES;
+    _ramWarningLabel = [UILabel new];
+    _ramWarningLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    _ramWarningLabel.textColor = [UIColor colorWithRed:1.0 green:0.86 blue:0.52 alpha:1];
+    _ramWarningLabel.numberOfLines = 0;
+    _ramWarningLabel.textAlignment = NSTextAlignmentCenter;
+    _ramWarningLabel.text = T(@"提示：当前设备内存约 4 GB，1080p / 1600×900+TAA / 2K 等高画质更容易触发内存压力或闪退；建议优先使用「性能」或 720p（仍可直接开始）。",
+                              @"Tip: This device has ≤4 GB RAM. Heavy presets (1080p / 1600×900+TAA / 2K) may cause memory pressure or crashes; Performance or 720p is recommended (you can still Play).");
+    _ramWarningLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [box addSubview:_ramWarningLabel];
+    [NSLayoutConstraint activateConstraints:@[
+        [box.widthAnchor constraintLessThanOrEqualToConstant:520],
+        [_ramWarningLabel.topAnchor constraintEqualToAnchor:box.topAnchor constant:8],
+        [_ramWarningLabel.bottomAnchor constraintEqualToAnchor:box.bottomAnchor constant:-8],
+        [_ramWarningLabel.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:12],
+        [_ramWarningLabel.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-12]]];
+    return box;
+}
+
+- (BOOL)isCurrentPictureHeavy {
+    if (_hasProfiles) {
+        pp_picture pic = totk_current_picture(NULL, NULL);
+        return start_is_heavy_picture(&pic, PP_THIS_GAME);
+    }
+    if (_hasResolution) {
+        NSString *res = [NSUserDefaults.standardUserDefaults stringForKey:@"TOTK_OUTPUT_RES"] ?: @"960x540";
+        unsigned w = 0, h = 0;
+        return ns2_parse_resolution(res.UTF8String, &w, &h) && w >= 1920;
+    }
+    return _hasPicture && _picture.selectedSegmentIndex >= 1;
+}
+
+- (void)updateRamWarning {
+    BOOL warn = start_is_low_ram_bytes(NSProcessInfo.processInfo.physicalMemory) && [self isCurrentPictureHeavy];
+    _ramWarningBanner.hidden = !warn;
+}
+
+#if !SHELL_PORT
+- (void)setOnManageUsers:(void (^)(void))onManageUsers {
+    _onManageUsers = [onManageUsers copy];
+    if (_manageUsers) {
+        _manageUsers.hidden = (_onManageUsers == nil);
+        [self rebuildControlsKeepingFocus:YES];
+    }
+    if (_advancedView) _advancedView.onManageUsers = _onManageUsers;
+}
+
+- (void)rebuildControlsKeepingFocus:(BOOL)keepFocus {
+    UIView *focused = (keepFocus && _row >= 0 && _row < (NSInteger)_controls.count) ? _controls[_row] : nil;
+    NSMutableArray<UIView *> *list = [_baseControls mutableCopy];
+    if (_manageUsers && _onManageUsers != nil) [list addObject:_manageUsers];
+    if (_start) [list addObject:_start];
+    _controls = list;
+    NSUInteger idx = focused ? [_controls indexOfObjectIdenticalTo:focused] : NSNotFound;
+    _row = idx != NSNotFound ? (NSInteger)idx : (NSInteger)_controls.count - 1;
+    if (keepFocus) [self focus];
+}
+
+- (void)manageUsers {
+    void (^cb)(void) = _onManageUsers;
+    if (cb) cb();
+}
+#endif
+
 - (void)changed {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     if (_hasResolution) {
@@ -218,6 +332,7 @@ static NSString *T(NSString *z, NSString *e) { return zh() ? z : e; }
     if (_hasScene && _picture.selectedSegmentIndex >= 1)   // 720p keeps the docked scene the player chose last
         [d setObject:_picture.selectedSegmentIndex == 2 ? @"1920x1080" : @"1600x900" forKey:_sceneKey];
     [d setObject:_fps.selectedSegmentIndex == 0 ? @"30" : @"60" forKey:@"TOTK_PHONE_FPS"];
+    [self updateRamWarning];
 }
 
 /* The chosen profile, and what it does (user 2026-11-17); Custom says what its combination is. */
@@ -231,8 +346,14 @@ static NSString *T(NSString *z, NSString *e) { return zh() ? z : e; }
     if (_advancedView || _done) return;
     [_poll invalidate]; _poll = nil;
     __weak TOTKStartView *weak = self;
+#if !SHELL_PORT
+    _advancedView = [[TOTKAdvancedView alloc] initWithFrame:self.bounds onBack:^{ [weak closeAdvanced]; }
+                                                    onStart:^{ [weak closeAdvanced]; [weak start]; }
+                                              onManageUsers:_onManageUsers];
+#else
     _advancedView = [[TOTKAdvancedView alloc] initWithFrame:self.bounds onBack:^{ [weak closeAdvanced]; }
                                                     onStart:^{ [weak closeAdvanced]; [weak start]; }];
+#endif
     [self addSubview:_advancedView];
 }
 /* Back from Advanced: the profile may now be Custom and MetalFX another value. */
@@ -250,6 +371,7 @@ static NSString *T(NSString *z, NSString *e) { return zh() ? z : e; }
     if (!_done) [self startPolling];
 }
 - (void)showProfile {
+    [self updateRamWarning];
     pp_picture pic = totk_current_picture(NULL, NULL);
 #if SHELL_PORT   /* a port: no scene size or edge smoothing (port_features.h); Animal Crossing's 60 is the 60 FPS mod */
     {
@@ -359,6 +481,7 @@ static NSString *T(NSString *z, NSString *e) { return zh() ? z : e; }
         }
         [d setObject:[NSString stringWithFormat:@"%ux%u",w,h] forKey:@"TOTK_OUTPUT_RES"];
         sender.selectedSegmentIndex=(w==960&&h==540)?0:(w==1280&&h==720)?1:(w==1920&&h==1080)?2:3;
+        [self updateRamWarning];
     }]];
     [self.window.rootViewController presentViewController:a animated:YES completion:nil];
 }
@@ -411,6 +534,9 @@ static NSString *T(NSString *z, NSString *e) { return zh() ? z : e; }
         else if (_hasResolution && s == _picture) [self resolutionChanged:s];
         else [self changed];
     } else if (confirm && at == _advanced) { [self openAdvanced]; return; }
+#if !SHELL_PORT
+    else if (confirm && _manageUsers && at == _manageUsers) { [self manageUsers]; return; }
+#endif
     else if (confirm && _row == last) { [self start]; return; }
     else if (confirm) _row = last;
     [self focus];
