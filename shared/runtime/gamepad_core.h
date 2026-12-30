@@ -572,6 +572,9 @@ static void attach_keyboard(GCKeyboard *keyboard) {
     keyboardPad = keyboard;
     keyboard.keyboardInput.keyChangedHandler = ^(GCKeyboardInput *input, GCControllerButtonInput *key, GCKeyCode code, BOOL pressed) {
         (void)input; (void)key;
+#ifdef GAMEPAD_ZELDA_IOS_INPUT
+        if (gamepad_zelda_ios_key_hook(code, pressed)) return;
+#endif
         if (keyboardPaused) return;
         int mac = mac_key_code(code);
         if (mac >= 0) runtime_input_key((unsigned)mac, pressed);
@@ -583,6 +586,9 @@ static void detach_keyboard(GCKeyboard *keyboard) {
         keyboard.keyboardInput.keyChangedHandler = nil;
         keyboardPad = nil;
     }
+#ifdef GAMEPAD_ZELDA_IOS_INPUT
+    gamepad_zelda_ios_keyboard_detach();
+#endif
     /* Release every key on any keyboard disconnect: a held W/Space must not keep the game walking after the keyboard
        sleeps or is detached, and the notification's object is not guaranteed to be the one attached. */
     for (unsigned mac = 0; mac < 128; mac++) runtime_input_key(mac, 0);
@@ -637,6 +643,9 @@ static void gamepad_start_gc(void) {
     [center addObserverForName:GCKeyboardDidDisconnectNotification object:nil queue:NSOperationQueue.mainQueue
                    usingBlock:^(NSNotification *notification) { detach_keyboard(notification.object); }];
     attach_keyboard(GCKeyboard.coalescedKeyboard);
+#ifdef GAMEPAD_ZELDA_IOS_INPUT
+    gamepad_zelda_ios_start(center);
+#endif
 #endif
     mouse_auto_start();   /* now the controllers are known: mouse mode by itself where nothing is picked (gamepad_mouse.h) */
 }

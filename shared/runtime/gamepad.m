@@ -3679,6 +3679,13 @@ static void load_controller_map(void) {
 #include "gamepad_game.h"   /* this game's hooks: mouse mode, the stick reach */
 #else
 #include "gamepad_game.h"   /* this game's hooks and switches */
+#if TARGET_OS_IPHONE && defined(TOTK_GAMEPAD_GAME_H) && !defined(GAME_ARK) && !defined(GAME_CP77) && !defined(GAME_FEFW) && !defined(GAME_DKB) && !defined(GAME_POKOPIA)
+#define GAMEPAD_ZELDA_IOS_INPUT 1
+static void gamepad_zelda_ios_start(NSNotificationCenter *center);
+static int gamepad_zelda_ios_key_hook(GCKeyCode code, BOOL pressed);
+static void gamepad_zelda_ios_keyboard_detach(void);
+static void gamepad_zelda_ios_text_capture_enter(void);
+#endif
 #endif
 #if defined(GAME_BOTW) || defined(GAME_BOTW2)
 #include "gyro_tilt.h"        // tilt mode: the sticks as a tilted and turned controller
@@ -3700,6 +3707,156 @@ static void gamepad_mapping_reset(void) {   /* main thread */
 #endif
 #endif
 }
+
+#ifdef GAMEPAD_ZELDA_IOS_INPUT
+/* ---- iPadOS GCMouse + key 1 quick-drawer toggle (strictly Zelda TARGET_OS_IPHONE) ----
+   Wires GCMouse connect/disconnect and mouseMovedHandler / leftButton / rightButton / middleButton /
+   auxiliaryButtons / scroll into the existing runtime_mouse_* state machine (gamepad_mouse.h), strictly
+   gated on runtime_mouse_enabled() and !textCapture. Also wires GCKeyCodeOne (key 1) to weak
+   runtime_settings_toggle() when !textCapture and !keyboardPaused, and releases held keys/mouse buttons
+   immediately when runtime_gamepad_text_capture(1) activates for an in-game drawer. */
+extern void runtime_settings_toggle(void) __attribute__((weak_import));
+static NSMutableArray<GCMouse *> *iosAttachedMice;
+static BOOL iosKeyOneDown;
+static uint64_t iosMouseScrollGen;
+static BOOL iosMouseScrollUpDown;
+static BOOL iosMouseScrollDownDown;
+
+static void ios_mouse_moved(float deltaX, float deltaY) {
+    if (!isfinite(deltaX) || !isfinite(deltaY)) return;
+    if (!runtime_mouse_enabled() || atomic_load(&textCapture)) return;
+    /* GCMouseInput deltaY grows upward; runtime_mouse_move / mouse_look expects AppKit-style deltaY growing downward. */
+    runtime_mouse_move((double)deltaX, (double)(-deltaY));
+}
+
+static void ios_mouse_button(int button, BOOL pressed) {
+    if (button < 0 || button >= CONTROLLER_MOUSE_BUTTONS) return;
+    if (pressed && (!runtime_mouse_enabled() || atomic_load(&textCapture))) return;
+    runtime_mouse_button(button, pressed ? 1 : 0);
+}
+
+static void ios_mouse_scroll_clear(void) {
+    iosMouseScrollGen++;
+    if (iosMouseScrollUpDown) { iosMouseScrollUpDown = NO; runtime_mouse_button(3, 0); }
+    if (iosMouseScrollDownDown) { iosMouseScrollDownDown = NO; runtime_mouse_button(4, 0); }
+}
+
+static void ios_mouse_scroll(float xValue, float yValue) {
+    (void)xValue;
+    if (!isfinite(yValue)) return;
+    const float threshold = 0.05f;
+    if (!runtime_mouse_enabled() || atomic_load(&textCapture) || fabsf(yValue) <= threshold) {
+        ios_mouse_scroll_clear();
+        return;
+    }
+    uint64_t gen = ++iosMouseScrollGen;
+    if (yValue > threshold) {
+        if (iosMouseScrollDownDown) { iosMouseScrollDownDown = NO; runtime_mouse_button(4, 0); }
+        iosMouseScrollUpDown = YES;
+        runtime_mouse_button(3, 1);
+    } else {
+        if (iosMouseScrollUpDown) { iosMouseScrollUpDown = NO; runtime_mouse_button(3, 0); }
+        iosMouseScrollDownDown = YES;
+        runtime_mouse_button(4, 1);
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        if (iosMouseScrollGen != gen) return;
+        if (iosMouseScrollUpDown) { iosMouseScrollUpDown = NO; runtime_mouse_button(3, 0); }
+        if (iosMouseScrollDownDown) { iosMouseScrollDownDown = NO; runtime_mouse_button(4, 0); }
+    });
+}
+
+static void attach_mouse(GCMouse *mouse) {
+    if (!mouse || !mouse.mouseInput) return;
+    if (!iosAttachedMice) iosAttachedMice = [NSMutableArray array];
+    if ([iosAttachedMice containsObject:mouse]) return;
+    [iosAttachedMice addObject:mouse];
+    mouse.handlerQueue = dispatch_get_main_queue();
+    GCMouseInput *mi = mouse.mouseInput;
+    mi.mouseMovedHandler = ^(GCMouseInput *input, float deltaX, float deltaY) {
+        (void)input;
+        ios_mouse_moved(deltaX, deltaY);
+    };
+    mi.leftButton.pressedChangedHandler = ^(GCControllerButtonInput *button, float value, BOOL pressed) {
+        (void)button; (void)value;
+        ios_mouse_button(0, pressed);
+    };
+    mi.rightButton.pressedChangedHandler = ^(GCControllerButtonInput *button, float value, BOOL pressed) {
+        (void)button; (void)value;
+        ios_mouse_button(1, pressed);
+    };
+    mi.middleButton.pressedChangedHandler = ^(GCControllerButtonInput *button, float value, BOOL pressed) {
+        (void)button; (void)value;
+        ios_mouse_button(2, pressed);
+    };
+    NSArray<GCDeviceButtonInput *> *aux = mi.auxiliaryButtons;
+    for (NSUInteger i = 0; i < aux.count && (int)(3 + i) < CONTROLLER_MOUSE_BUTTONS; i++) {
+        int btnIndex = (int)(3 + i);
+        aux[i].pressedChangedHandler = ^(GCControllerButtonInput *button, float value, BOOL pressed) {
+            (void)button; (void)value;
+            ios_mouse_button(btnIndex, pressed);
+        };
+    }
+    mi.scroll.valueChangedHandler = ^(GCControllerDirectionPad *dpad, float xValue, float yValue) {
+        (void)dpad;
+        ios_mouse_scroll(xValue, yValue);
+    };
+    fprintf(stderr, "[totk-input] mouse connected: %s\n", (mouse.vendorName ?: @"mouse").UTF8String);
+}
+
+static void detach_mouse(GCMouse *mouse) {
+    if (mouse) {
+        GCMouseInput *mi = mouse.mouseInput;
+        mi.mouseMovedHandler = nil;
+        mi.leftButton.pressedChangedHandler = nil;
+        mi.rightButton.pressedChangedHandler = nil;
+        mi.middleButton.pressedChangedHandler = nil;
+        for (GCDeviceButtonInput *aux in mi.auxiliaryButtons) aux.pressedChangedHandler = nil;
+        mi.scroll.valueChangedHandler = nil;
+        [iosAttachedMice removeObjectIdenticalTo:mouse];
+    }
+    iosMouseScrollGen++;
+    iosMouseScrollUpDown = NO;
+    iosMouseScrollDownDown = NO;
+    runtime_mouse_release();
+    fprintf(stderr, "[totk-input] mouse disconnected: %s\n", (mouse.vendorName ?: @"mouse").UTF8String);
+}
+
+static void gamepad_zelda_ios_start(NSNotificationCenter *center) {
+    [center addObserverForName:GCMouseDidConnectNotification object:nil queue:NSOperationQueue.mainQueue
+                   usingBlock:^(NSNotification *notification) { attach_mouse(notification.object); }];
+    [center addObserverForName:GCMouseDidDisconnectNotification object:nil queue:NSOperationQueue.mainQueue
+                   usingBlock:^(NSNotification *notification) { detach_mouse(notification.object); }];
+    for (GCMouse *mouse in GCMouse.mice) attach_mouse(mouse);
+}
+
+static int gamepad_zelda_ios_key_hook(GCKeyCode code, BOOL pressed) {
+    if (code == GCKeyCodeOne) {
+        BOOL wasDown = iosKeyOneDown;
+        iosKeyOneDown = pressed;
+        if (pressed && !wasDown && !keyboardPaused && !atomic_load(&textCapture)) {
+            if (&runtime_settings_toggle != NULL) runtime_settings_toggle();
+        }
+        return 1;
+    }
+    if (atomic_load(&textCapture)) return 1;
+    return 0;
+}
+
+static void gamepad_zelda_ios_keyboard_detach(void) {
+    iosKeyOneDown = NO;
+}
+
+static void gamepad_zelda_ios_text_capture_enter(void) {
+    iosKeyOneDown = NO;
+    iosMouseScrollGen++;
+    iosMouseScrollUpDown = NO;
+    iosMouseScrollDownDown = NO;
+    for (unsigned mac = 0; mac < 128; mac++) runtime_input_key(mac, 0);
+    if (NSThread.isMainThread) runtime_mouse_release();
+    else dispatch_async(dispatch_get_main_queue(), ^{ runtime_mouse_release(); });
+}
+#endif
 
 #if defined(GAME_BOTW) || defined(GAME_BOTW2)
 /* ---- Tilt mode (runtime/gyro_tilt.h; rebased from PR #1354 by @liafonx) ----
@@ -6810,6 +6967,9 @@ void runtime_gamepad_read(RuntimeGamepadState *out) {
 #else
     /* UI actions must not start persistent gameplay tap/toggle bindings. */
     memset(tapUntil, 0, sizeof tapUntil); memset(toggleOn, 0, sizeof toggleOn); memset(toggleMoved, 0, sizeof toggleMoved);
+#ifdef GAMEPAD_ZELDA_IOS_INPUT
+    if (on) gamepad_zelda_ios_text_capture_enter();
+#endif
 #endif
     refresh_gamepads();
 }
