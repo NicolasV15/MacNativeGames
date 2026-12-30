@@ -398,7 +398,7 @@ static void overlay_load(const char *dir,int required,int mods) {
     }else{
      struct stat st_after;need(fstat(fd,&st_after)==0,"RomFS overlay stat after hash");
      RomfsProof fp_after=mods_stat_proof(&st_after);
-     if(memcmp(&fp_before,&fp_after,sizeof fp_before)!=0){close(fd);free(mbuf);runtime_fail("RomFS overlay file changed during verification");}
+     if(memcmp(&fp_before,&fp_after,sizeof fp_before)!=0){close(fd);free(mbuf);runtime_fail("RomFS overlay file modified while hashing");}
      if(!S_ISREG(st.st_mode))can_write_proof=0;
      else if(can_write_proof)CC_SHA256_Update(&key_ctx,&fp_before,sizeof fp_before);
     }
