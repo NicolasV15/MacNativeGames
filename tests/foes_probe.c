@@ -22,21 +22,55 @@ static uint8_t *heap, *alias_space;
 static size_t heap_size, alias_size_val;
 #define ALIAS_START ((uintptr_t)alias_space)
 #define ALIAS_SIZE alias_size_val
+#ifdef FOES_TEST_LOCKED_SCAN_RANGES
+static pthread_mutex_t memory_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned char alias_pages[512];
+#endif
 
 static _Atomic uint64_t fake_clock_ms = 100000;
+#ifndef FOES_TEST_LOCKED_SCAN_RANGES
 static _Atomic unsigned full_scan_calls;
+#endif
 static double scan_now(void) { return (double)atomic_load(&fake_clock_ms) / 1000.0; }
 static int scan_read(uint64_t at, void *to, uint64_t len) {
     mach_vm_size_t got = 0;
     return mach_vm_read_overwrite(mach_task_self(), at, len, (mach_vm_address_t)(uintptr_t)to, &got) == KERN_SUCCESS && got == len;
 }
+#ifndef FOES_TEST_LOCKED_SCAN_RANGES
 static void scan_ranges(void (*each)(uint64_t start, uint64_t end)) {
     atomic_fetch_add(&full_scan_calls, 1);
     if (heap && heap_size) each((uintptr_t)heap, (uintptr_t)heap + heap_size);
     if (alias_space && alias_size_val) each((uintptr_t)alias_space, (uintptr_t)alias_space + alias_size_val);
 }
+#endif
 
 #include "foes.h"
+
+#ifdef FOES_TEST_LOCKED_SCAN_RANGES
+static unsigned locked_range_count, locked_lock_held_count;
+static uint64_t locked_alias_bytes;
+static void check_unlocked_each(uint64_t start, uint64_t end) {
+    if (pthread_mutex_trylock(&memory_lock) == 0) {
+        pthread_mutex_unlock(&memory_lock);
+    } else {
+        locked_lock_held_count++;
+    }
+    locked_range_count++;
+    if (alias_space && start >= ALIAS_START && end <= ALIAS_START + ALIAS_SIZE) locked_alias_bytes += end - start;
+}
+static _Atomic int mutator_stop;
+static void *alias_mutator_thread(void *arg) {
+    (void)arg;
+    unsigned step = 0;
+    while (!atomic_load_explicit(&mutator_stop, memory_order_acquire)) {
+        pthread_mutex_lock(&memory_lock);
+        for (unsigned i = 0; i < 400; i += 2) alias_pages[i] = (unsigned char)((step + i) & 1);
+        pthread_mutex_unlock(&memory_lock);
+        step++;
+    }
+    return NULL;
+}
+#endif
 
 static int failures;
 static void expect(int ok, const char *what) {
@@ -142,6 +176,35 @@ int main(void) {
     expect(heap != MAP_FAILED && alias_space != MAP_FAILED, "mmap heap and alias regions");
     expect((uintptr_t)heap >= 0x100000000ull && (uintptr_t)alias_space >= 0x100000000ull, "regions above 4 GiB");
 
+#ifdef FOES_TEST_LOCKED_SCAN_RANGES
+    /* 0. Verify iOS locked scan_ranges snapshots alias_pages[] under memory_lock, releases the lock before each(),
+       handles >128 disjoint mapped ranges without truncation, and survives concurrent alias_pages mutation. */
+    alias_size_val = 400 * 4096;
+    pthread_mutex_lock(&memory_lock);
+    memset(alias_pages, 0, sizeof alias_pages);
+    for (unsigned i = 0; i < 320; i += 2) alias_pages[i] = 1;   /* 160 disjoint 4 KiB runs (> 128 batch size) */
+    pthread_mutex_unlock(&memory_lock);
+    locked_range_count = locked_lock_held_count = 0;
+    locked_alias_bytes = 0;
+    scan_ranges(check_unlocked_each);
+    expect(locked_lock_held_count == 0, "locked scan_ranges: memory_lock released before invoking each()");
+    expect(locked_range_count == 1 + 160, "locked scan_ranges: visits heap + all 160 disjoint alias runs (>128 batch)");
+    expect(locked_alias_bytes == 160 * 4096, "locked scan_ranges: exact alias bytes across multi-batch snapshot");
+
+    pthread_t mut;
+    atomic_store_explicit(&mutator_stop, 0, memory_order_release);
+    expect(pthread_create(&mut, NULL, alias_mutator_thread, NULL) == 0, "locked scan_ranges: start concurrent mutator");
+    for (int iter = 0; iter < 500; iter++) scan_ranges(check_unlocked_each);
+    atomic_store_explicit(&mutator_stop, 1, memory_order_release);
+    pthread_join(mut, NULL);
+
+    /* Mark entire 1 MiB alias region mapped for the remaining actor-search tests. */
+    alias_size_val = 0x100000;
+    pthread_mutex_lock(&memory_lock);
+    memset(alias_pages, 1, 0x100000 / 4096);
+    pthread_mutex_unlock(&memory_lock);
+#endif
+
     /* 1. Actors in heap (NS1 layout): full scan + cached narrow scan + shield hit kinds */
     Scene sc;
     reset_foes_state();
@@ -199,6 +262,7 @@ int main(void) {
     expect(foes_count == 1 && foe_shields_count == 3, "mixed: finds enemy and shields in both regions");
     expect(runtime_foe_shield_hit() == SHIELD_METAL, "mixed: still detects nearby metal shield hit");
 
+#ifndef FOES_TEST_LOCKED_SCAN_RANGES
     /* Verify foes_thread does not reset the 2 s full-scan rate limit when foes_hi remains 0 */
     atomic_store(&full_scan_calls, 0);
     atomic_store(&fake_clock_ms, 100000);
@@ -216,6 +280,7 @@ int main(void) {
     for (int i = 0; i < 200 && atomic_load(&full_scan_calls) < 2; i++) usleep(1000);
     expect(atomic_load(&full_scan_calls) == 2, "mixed thread: full scan resumes after 2 s");
     usleep(20000);   /* let foes_thread return to semaphore wait before process exit */
+#endif
 
     if (failures) return 1;
     puts("foes_probe: ok");
